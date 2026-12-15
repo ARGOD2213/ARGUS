@@ -61,4 +61,44 @@ class TimelineServiceTest {
                 .containsExactly("SENSOR_CRITICAL", "ALERT_ACKNOWLEDGED");
         assertThat(timeline.events().get(1).detail()).contains("op-7");
     }
+
+    @Test
+    void buildsReadableDetailsAndKeepsAdvisoryRightAfterItsAlert() {
+        DynamoDbClient dynamo = mock(DynamoDbClient.class);
+        String sameSecond = Instant.now().minusSeconds(120).toString();
+
+        Map<String, AttributeValue> warningRow = Map.of(
+                "deviceId", AttributeValue.fromS("COMP-01"),
+                "timestamp", AttributeValue.fromS(sameSecond),
+                "alertId", AttributeValue.fromS("alert-2"),
+                "status", AttributeValue.fromS("WARNING"),
+                "sensorType", AttributeValue.fromS("TEMPERATURE"),
+                "value", AttributeValue.fromN("71"),
+                "unit", AttributeValue.fromS("C"),
+                "aiIncidentSummary", AttributeValue.fromS("Bearing heat rising"),
+                "aiRecommendedAction", AttributeValue.fromS("Check lubrication"));
+        // Acknowledged in the same second as the alert, and listed first by the query.
+        Map<String, AttributeValue> ackRow = Map.of(
+                "deviceId", AttributeValue.fromS("COMP-01"),
+                "timestamp", AttributeValue.fromS(sameSecond),
+                "recordType", AttributeValue.fromS("ALERT_ACKNOWLEDGEMENT"),
+                "originalAlertId", AttributeValue.fromS("alert-2"),
+                "acknowledgedBy", AttributeValue.fromS("op-9"),
+                "acknowledgedAt", AttributeValue.fromS(sameSecond),
+                "operatorNote", AttributeValue.fromS("on site"));
+        when(dynamo.query(any(QueryRequest.class)))
+                .thenReturn(QueryResponse.builder().items(List.of(ackRow, warningRow)).build());
+
+        List<TimelineService.TimelineEvent> events = new TimelineService(dynamo, "iot-sensor-events")
+                .buildTimeline("COMP-01", 1).events();
+
+        assertThat(events).extracting(TimelineService.TimelineEvent::type)
+                .containsExactly("SENSOR_WARNING", "ALERT_ACKNOWLEDGED", "AI_ADVISORY");
+        assertThat(events.get(0).detail()).isEqualTo("TEMPERATURE 71 C - WARNING");
+        assertThat(events.get(0).color()).isEqualTo("amber");
+        assertThat(events.get(1).detail()).isEqualTo("Acknowledged by op-9: on site");
+        assertThat(events.get(1).relatedAlertId()).isEqualTo("alert-2");
+        assertThat(events.get(2).detail()).isEqualTo(
+                "AI: Bearing heat rising | Action: Check lubrication - AI ADVISORY | Not a control action");
+    }
 }

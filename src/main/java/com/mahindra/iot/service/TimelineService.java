@@ -39,92 +39,86 @@ public class TimelineService {
 
     public MachineTimeline buildTimeline(String machineId, int hours) {
         Instant from = Instant.now().minusSeconds(hours * 3600L);
-        String fromStr = from.toString();
 
         // One Query on the partition key (deviceId) with a sort-key range (timestamp >= from)
         // reads only this machine's rows in the window. Acknowledgement audit rows use the
         // acknowledgement time as their timestamp, so they fall in the same range.
-        List<Map<String, AttributeValue>> alerts = new ArrayList<>();
-        List<Map<String, AttributeValue>> acks = new ArrayList<>();
-        for (Map<String, AttributeValue> item : queryMachineWindow(machineId, fromStr)) {
+        List<TimelineEvent> events = new ArrayList<>();
+        List<TimelineEvent> acknowledgementEvents = new ArrayList<>();
+        for (Map<String, AttributeValue> item : queryMachineWindow(machineId, from.toString())) {
             boolean isAckRecord = ACK_RECORD_TYPE.equals(strVal(item, "recordType"));
             boolean isAlertRow = item.containsKey("alertId") && !item.containsKey("recordType");
             if (isAckRecord) {
-                acks.add(item);
+                acknowledgementEvents.add(toAcknowledgementEvent(item));
             } else if (isAlertRow) {
-                alerts.add(item);
+                events.addAll(toAlertEvents(item));
             }
+            // Plain readings without an alert are not shown on the timeline.
         }
 
-        List<TimelineEvent> events = new ArrayList<>();
-
-        for (Map<String, AttributeValue> item : alerts) {
-            String severity = strVal(item, "status");
-            String ts = strVal(item, "timestamp");
-            String alertId = strVal(item, "alertId");
-            String sensor = strVal(item, "sensorType");
-            String value = attrAsString(item.get("value"));
-            String unit = strVal(item, "unit");
-
-            String type;
-            String color;
-            if ("CRITICAL".equals(severity)) {
-                type = "SENSOR_CRITICAL";
-                color = "red";
-            } else if ("WARNING".equals(severity)) {
-                type = "SENSOR_WARNING";
-                color = "amber";
-            } else {
-                type = "SENSOR_NORMAL";
-                color = "green";
-            }
-
-            String detail = sensor + " " + value
-                + (unit.isEmpty() ? "" : " " + unit)
-                + " - " + severity;
-
-            events.add(new TimelineEvent(
-                formatTime(ts), epochOf(ts), ts,
-                type, detail, color, alertId
-            ));
-
-            String aiNote = strVal(item, "aiIncidentSummary");
-            if (!aiNote.isEmpty()) {
-                String aiAction = strVal(item, "aiRecommendedAction");
-                events.add(new TimelineEvent(
-                    formatTime(ts), epochOf(ts) + 1, ts,
-                    "AI_ADVISORY",
-                    "AI: " + truncate(aiNote, 120)
-                        + (aiAction.isEmpty() ? "" : " | Action: " + truncate(aiAction, 60))
-                        + " - AI ADVISORY | Not a control action",
-                    "purple", alertId
-                ));
-            }
-        }
-
-        for (Map<String, AttributeValue> item : acks) {
-            String ts = strVal(item, "acknowledgedAt");
-            String operator = strVal(item, "acknowledgedBy");
-            String note = strVal(item, "operatorNote");
-            String origAlert = strVal(item, "originalAlertId");
-
-            String detail = "Acknowledged by " + operator
-                + (note.isEmpty() ? "" : ": " + truncate(note, 80));
-
-            events.add(new TimelineEvent(
-                formatTime(ts), epochOf(ts), ts,
-                "ALERT_ACKNOWLEDGED",
-                detail, "blue", origAlert
-            ));
-        }
-
+        // Alerts first, then acknowledgements, then a stable sort by time: when an alert and its
+        // acknowledgement fall in the same second, the alert stays first.
+        events.addAll(acknowledgementEvents);
         events.sort(Comparator.comparingLong(TimelineEvent::epoch));
 
-        return new MachineTimeline(
-            machineId, from.toString(),
-            Instant.now().toString(),
-            hours, events
-        );
+        return new MachineTimeline(machineId, from.toString(), Instant.now().toString(), hours, events);
+    }
+
+    /** One alert row becomes a sensor event, plus an advisory event when the row has an advisory note. */
+    private List<TimelineEvent> toAlertEvents(Map<String, AttributeValue> item) {
+        String severity = strVal(item, "status");
+        String timestamp = strVal(item, "timestamp");
+        String alertId = strVal(item, "alertId");
+
+        String type;
+        String color;
+        if ("CRITICAL".equals(severity)) {
+            type = "SENSOR_CRITICAL";
+            color = "red";
+        } else if ("WARNING".equals(severity)) {
+            type = "SENSOR_WARNING";
+            color = "amber";
+        } else {
+            type = "SENSOR_NORMAL";
+            color = "green";
+        }
+
+        String detail = strVal(item, "sensorType") + " " + attrAsString(item.get("value"));
+        String unit = strVal(item, "unit");
+        if (!unit.isEmpty()) {
+            detail = detail + " " + unit;
+        }
+        detail = detail + " - " + severity;
+
+        List<TimelineEvent> result = new ArrayList<>();
+        result.add(new TimelineEvent(formatTime(timestamp), epochOf(timestamp), timestamp,
+            type, detail, color, alertId));
+
+        String advisoryNote = strVal(item, "aiIncidentSummary");
+        if (!advisoryNote.isEmpty()) {
+            String advisoryDetail = "AI: " + truncate(advisoryNote, 120);
+            String recommendedAction = strVal(item, "aiRecommendedAction");
+            if (!recommendedAction.isEmpty()) {
+                advisoryDetail = advisoryDetail + " | Action: " + truncate(recommendedAction, 60);
+            }
+            advisoryDetail = advisoryDetail + " - AI ADVISORY | Not a control action";
+            // epoch + 1 so the advisory always sorts right after the alert it explains.
+            result.add(new TimelineEvent(formatTime(timestamp), epochOf(timestamp) + 1, timestamp,
+                "AI_ADVISORY", advisoryDetail, "purple", alertId));
+        }
+        return result;
+    }
+
+    /** One acknowledgement audit row becomes an "acknowledged by" event linked to the original alert. */
+    private TimelineEvent toAcknowledgementEvent(Map<String, AttributeValue> item) {
+        String acknowledgedAt = strVal(item, "acknowledgedAt");
+        String detail = "Acknowledged by " + strVal(item, "acknowledgedBy");
+        String note = strVal(item, "operatorNote");
+        if (!note.isEmpty()) {
+            detail = detail + ": " + truncate(note, 80);
+        }
+        return new TimelineEvent(formatTime(acknowledgedAt), epochOf(acknowledgedAt), acknowledgedAt,
+            "ALERT_ACKNOWLEDGED", detail, "blue", strVal(item, "originalAlertId"));
     }
 
     /**
