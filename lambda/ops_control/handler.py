@@ -1,6 +1,8 @@
+import base64
 import boto3
-import json
 import datetime
+import hmac
+import json
 import os
 from boto3.dynamodb.conditions import Attr
 
@@ -23,16 +25,39 @@ def get_control_password():
     return _cached_password
 
 
-def check_auth(event):
-    body = {}
+def _request_body(event):
+    """Parse the JSON body, tolerating base64 encoding and non-object payloads."""
+    raw = event.get("body") or "{}"
     try:
-        body = json.loads(event.get("body") or "{}")
-    except Exception:
-        pass
+        if event.get("isBase64Encoded"):
+            raw = base64.b64decode(raw).decode("utf-8")
+        body = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    return body if isinstance(body, dict) else {}
 
-    headers = event.get("headers") or {}
-    provided = body.get("password") or headers.get("x-ops-password", "")
-    return provided == get_control_password()
+
+def check_auth(event):
+    body = _request_body(event)
+    headers = {str(k).lower(): v for k, v in (event.get("headers") or {}).items()}
+    provided = body.get("password") or headers.get("x-ops-password") or ""
+    expected = get_control_password() or ""
+    if not isinstance(provided, str) or not provided or not expected:
+        return False
+    # Constant-time comparison so response timing does not leak the password.
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _scan_all(table, **kwargs):
+    """Scan every page; a filtered scan only returns matches from the page it read."""
+    items = []
+    while True:
+        resp = table.scan(**kwargs)
+        items.extend(resp.get("Items", []))
+        last_key = resp.get("LastEvaluatedKey")
+        if not last_key:
+            return items
+        kwargs["ExclusiveStartKey"] = last_key
 
 
 def get_status():
@@ -43,8 +68,9 @@ def get_status():
     uptime = 0
 
     if state == "running" and launch:
+        # total_seconds(): timedelta.seconds drops whole days and wraps every 24 hours.
         uptime = int(
-            (datetime.datetime.now(datetime.timezone.utc) - launch).seconds / 60
+            (datetime.datetime.now(datetime.timezone.utc) - launch).total_seconds() // 60
         )
 
     def get_edge_status():
@@ -56,10 +82,10 @@ def get_status():
         try:
             ddb = boto3.resource("dynamodb", region_name="ap-south-1")
             table = ddb.Table("iot-sensor-events")
-            resp = table.scan(
-                FilterExpression=Attr("alertId").begins_with("edge_heartbeat#")
+            items = _scan_all(
+                table,
+                FilterExpression=Attr("alertId").begins_with("edge_heartbeat#"),
             )
-            items = resp.get("Items", [])
             if not items:
                 return "UNKNOWN"
 
@@ -79,7 +105,7 @@ def get_status():
         "state": state,
         "uptimeMinutes": uptime,
         "appUrl": f"http://{ELASTIC_IP}:8080" if state == "running" else None,
-        "checkedAt": datetime.datetime.utcnow().isoformat() + "Z",
+        "checkedAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
         "edgeStatus": get_edge_status(),
     }
 
