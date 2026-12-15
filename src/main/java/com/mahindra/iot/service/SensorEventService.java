@@ -7,16 +7,25 @@ import com.mahindra.iot.model.Alert;
 import com.mahindra.iot.model.SensorEvent;
 import com.mahindra.iot.repository.SensorEventRepository;
 import lombok.RequiredArgsConstructor;
+import com.mahindra.iot.util.AiAdvisoryWrapper;
+import jakarta.annotation.PreDestroy;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.annotation.CacheEvict;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.data.redis.core.RedisTemplate;
 import org.springframework.stereotype.Service;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.*;
+import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 
 @Service
 @RequiredArgsConstructor
@@ -37,6 +46,15 @@ public class SensorEventService {
     private static final int    MAX_LIVE   = 50;
     private final Deque<SensorEvent> liveFallback = new ConcurrentLinkedDeque<>();
     private final Map<String, Alert> alertsFallback = new ConcurrentHashMap<>();
+
+    /**
+     * Bounded pool for the advisory step. If it is saturated the advisory is skipped
+     * (OVERLOADED) instead of queueing work behind a slow model; alerting is unaffected.
+     */
+    private final ExecutorService advisoryExecutor = newAdvisoryExecutor();
+
+    @Value("${ai.advisory.timeout-ms:2000}")
+    private long advisoryTimeoutMs = 2000;
 
     @CacheEvict(value = {
             "live-dashboard",
@@ -80,9 +98,17 @@ public class SensorEventService {
             weatherCorrelationService.enrich(event);
         }
 
-        // 2. Predictive analysis (only for WARNING or CRITICAL)
-        if (!Boolean.TRUE.equals(req.getSkipAiAnalysis())) {
-            predictiveAnalysisService.analyze(event);
+        // 2. Advisory analysis, isolated from the rule verdict: down / slow / invalid output
+        //    marks the advisory UNAVAILABLE but never blocks or changes the alert below.
+        if (Boolean.TRUE.equals(req.getSkipAiAnalysis())) {
+            AiAdvisoryWrapper.markSkipped(event);
+        } else {
+            String advisoryStatus = AiAdvisoryWrapper.runGuarded(event, predictiveAnalysisService::analyze,
+                    Duration.ofMillis(advisoryTimeoutMs), advisoryExecutor);
+            if (!AiAdvisoryWrapper.STATUS_AVAILABLE.equals(advisoryStatus)) {
+                log.warn("Advisory unavailable for device={} ({}); rule verdict {} stands",
+                        req.getDeviceId(), event.getAdvisoryUnavailableReason(), status);
+            }
         }
 
         // 3. Save to DynamoDB
@@ -133,6 +159,20 @@ public class SensorEventService {
         cacheAlert(event.getDeviceId(), alert);
         log.warn("ALERT: alertId={}, device={}, severity={}, riskScore={}",
                 alertId, event.getDeviceId(), event.getStatus(), event.getAiRiskScore());
+    }
+
+    @PreDestroy
+    void shutdownAdvisoryExecutor() {
+        advisoryExecutor.shutdownNow();
+    }
+
+    private static ExecutorService newAdvisoryExecutor() {
+        AtomicInteger counter = new AtomicInteger();
+        return new ThreadPoolExecutor(2, 4, 60, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64), runnable -> {
+            Thread thread = new Thread(runnable, "advisory-" + counter.incrementAndGet());
+            thread.setDaemon(true);
+            return thread;
+        }, new ThreadPoolExecutor.AbortPolicy());
     }
 
     @Cacheable("live-dashboard")

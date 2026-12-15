@@ -14,7 +14,7 @@ import java.io.Serializable;
 
 @DynamoDbBean
 @Data
-@Builder
+@Builder(toBuilder = true)
 @NoArgsConstructor
 @AllArgsConstructor
 public class SensorEvent implements Serializable {
@@ -76,6 +76,11 @@ public class SensorEvent implements Serializable {
     private Double claudeRiskScore;
     private Double gpt4RiskScore;
     private String llmConsensus;
+
+    /** AVAILABLE when the advisory layer produced a valid result in time, UNAVAILABLE otherwise. */
+    private String advisoryStatus;
+    /** Why the advisory is unavailable (TIMEOUT, ERROR, INVALID_OUTPUT, OVERLOADED, SKIPPED). */
+    private String advisoryUnavailableReason;
 
     private String snsMessageId;
     private String sqsMessageId;
