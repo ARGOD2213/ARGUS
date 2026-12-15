@@ -46,7 +46,76 @@ All advisory output uses AiAdvisoryWrapper semantics and remains non-control gui
 Athena + S3 for history, DynamoDB for events (ADR-004).  
 Sprint 8 adds explicit human approval states plus alert evidence records for AI advisories without changing the read-only OT boundary.
 
-No ECS. No ALB. No NAT Gateway. No Redis. No MySQL.
+No ECS. No ALB. No NAT Gateway. No MySQL. Redis is optional: the live feed and
+latest-alert cache fall back to bounded in-memory structures when Redis is absent.
+
+### Alert pipeline
+
+```mermaid
+flowchart LR
+    subgraph Edge["Edge PC (edge/agent)"]
+        MQTT[MQTT sensors] --> N[normaliser] --> RB[(SQLite ring buffer)]
+        RB --> F[SQS forwarder]
+        N -. cloud down .-> LR[local rules]
+    end
+    F -->|FIFO, group = machine_id,<br/>content-hash dedup id| Q[[SQS iot-events.fifo]]
+    Q --> L[Lambda rule engine<br/>lambda/rule_engine]
+    L -->|conditional put| D[(DynamoDB dedup table)]
+    L --> SNS[[SNS iot-alerts]]
+    L --> E[(DynamoDB iot-sensor-events)]
+    Q -. redrive .-> DLQ[[DLQ]]
+
+    API[POST /api/v1/sensor/ingest] --> S[Spring Boot<br/>SensorEventService]
+    S --> T[ThresholdConfig<br/>rule verdict]
+    S --> W[AiAdvisoryWrapper.runGuarded<br/>time-boxed, validated]
+    W --> P[PredictiveAnalysisService<br/>local ensemble / cache / rules]
+    S --> E
+    S --> SNS
+    E --> DASH[Operator dashboards]
+```
+
+### Ingest request flow (Spring Boot)
+
+```mermaid
+sequenceDiagram
+    participant C as Client / SQS poller
+    participant S as SensorEventService
+    participant R as ThresholdConfig
+    participant A as AiAdvisoryWrapper
+    participant M as Advisory (model)
+    participant N as SNS + SQS
+    C->>S: SensorIngestRequest
+    S->>R: evaluate(type, value)
+    R-->>S: NORMAL / WARNING / CRITICAL (final)
+    S->>A: runGuarded(copy of event, timeout)
+    A->>M: analyze(copy)
+    alt valid result within budget
+        A-->>S: advisory fields copied, AVAILABLE
+    else error / timeout / garbage / pool full
+        A-->>S: advisory UNAVAILABLE + reason
+    end
+    S->>S: save event (DynamoDB)
+    opt WARNING or CRITICAL
+        S->>N: publish alert (failures logged, never thrown)
+    end
+    S-->>C: event + labelled advisory block
+```
+
+### Failure handling
+
+| Failure | Behaviour |
+|---|---|
+| Model throws, hangs past `ai.advisory.timeout-ms` (2 s), returns out-of-range / blank output, or advisory pool is saturated | Alert is still raised from the threshold verdict; advisory marked `UNAVAILABLE` with a reason (`ERROR`, `TIMEOUT`, `INVALID_OUTPUT`, `OVERLOADED`). The advisory runs on a copy, so it can never change `status`, `value` or thresholds. |
+| SNS / SQS publish fails (Spring) | Logged; message id recorded as `SNS_FAILED` / `SQS_FAILED`; ingest does not fail. |
+| Redis down | In-memory fallback (last 50 events, latest alert per device). |
+| SQS message malformed | Dropped as poison (Spring poller and Lambda). |
+| Ingest / SNS fails for a queued message | Spring poller leaves it undeleted; Lambda returns it in `batchItemFailures`. It is retried, then redriven to the DLQ. |
+| FIFO message fails | Later messages of the same message group in that batch are not processed and are retried with it, preserving per-machine order. |
+| Redelivered / duplicate message | Lambda: DynamoDB conditional-put dedup per `machine#sensor#severity` window (claim released if SNS publish fails). Spring poller: recently ingested message ids are skipped. |
+| Rules file in S3 unreadable | Lambda keeps the last good rulepack; fails only if none was ever loaded. |
+| Cloud unreachable at the edge | Events stay in the SQLite ring buffer and are replayed in insertion order; local rules raise alerts to a JSONL log. Re-sends reuse the same dedup id. |
+
+More detail and trade-offs: [`docs/INTERVIEW-NOTES.md`](docs/INTERVIEW-NOTES.md).
 
 ---
 
@@ -62,7 +131,6 @@ The machine intelligence path now exposes a named ensemble instead of a single g
 
 These models power the machine chat, predictive summary cards, driver breakdowns, and the local advisory path used for portfolio demos without paid runtime inference.
 
-Additional depth now exposed in the intelligence console:
 Additional depth now exposed in the intelligence console:
 
 - `ARGUS Sensor Drift Sentinel`: machine-baseline deviation scoring for subtle drift detection
@@ -157,12 +225,37 @@ Factories Act 1948 — Worker safety compliance
 
 ```bash
 cp .env.example .env
-# Fill ARGUS_USERNAME, ARGUS_PASSWORD, AWS credentials,
+# Fill ARGUS_DASHBOARD_USER, ARGUS_DASHBOARD_PASS, AWS credentials,
 # WEATHER_API_KEY
 mvn -q -DskipTests package
 java -jar target/iot-alert-engine-2.0.0.jar
 # Open http://localhost:8080
 ```
+
+The app refuses to start with a blank dashboard password, and with the default
+`changeme` unless `PLATFORM_ENVIRONMENT` is `demo` or `local`.
+
+## Testing
+
+No AWS account, credentials or model keys are needed; AWS clients and the
+advisory model are replaced by mocks / in-memory stand-ins.
+
+```bash
+mvn -B verify                                   # Java unit + WebMvc slice tests, JaCoCo report in target/site/jacoco
+python3 -I -m unittest discover -s tests/python -t tests/python   # Lambda rule engine + edge agent
+```
+
+| Suite | What it proves |
+|---|---|
+| `ThresholdConfigTest` | Warning/critical boundaries, low-is-bad and binary sensors |
+| `AiAdvisoryWrapperTest`, `SensorEventServiceTest` | Model down / slow / garbage / overloaded still raises the alert; advisory labelled unavailable; advisory cannot change the verdict |
+| `OperationalAlertScoringServiceTest`, `PredictiveAnalysisServiceTest` | Precision score bounds and actionability; local model -> cache -> rule-based fallback chain |
+| `SqsServiceTest` | Poison vs retryable messages, FIFO group halt, duplicate delivery, FIFO group / dedup ids on send |
+| `SensorControllerSecurityTest`, `AlertWorkflowControllerTest` | 401 without credentials, ProblemDetail validation errors, review state machine 404/409 |
+| `tests/python/test_rule_engine.py` | Rule matching, dedup window, partial batch failures, FIFO ordering, dedup release on publish failure, stale rulepack fallback |
+| `tests/python/test_edge_*.py` | Ring buffer order/purge/restart, normaliser, offline rules parity with `rules.json`, idempotent re-send |
+
+CI (`.github/workflows/ci.yml`) runs both suites on every push and pull request.
 
 ---
 
