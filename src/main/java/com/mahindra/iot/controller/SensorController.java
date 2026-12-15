@@ -13,12 +13,22 @@ import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.web.bind.annotation.*;
+import org.springframework.web.bind.annotation.GetMapping;
+import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PostMapping;
+import org.springframework.web.bind.annotation.RequestBody;
+import org.springframework.web.bind.annotation.RequestMapping;
+import org.springframework.web.bind.annotation.RequestParam;
+import org.springframework.web.bind.annotation.RestController;
 
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
+/**
+ * Core endpoints: ingest, live dashboard, alert history, device history/stats/prediction,
+ * weather and the public health check. No business logic here - each method calls one service.
+ */
 @RestController
 @RequestMapping("/api/v1")
 @RequiredArgsConstructor
@@ -43,12 +53,13 @@ public class SensorController {
         response.put("value", event.getValue());
         response.put("status", event.getStatus());
         response.put("alertFired", event.getAlertId() != null);
-        response.put("aiRiskScore", event.getAiRiskScore() != null ? event.getAiRiskScore() : "N/A");
-        response.put("alertPrecisionScore", event.getAlertPrecisionScore() != null ? event.getAlertPrecisionScore() : "N/A");
-        response.put("alertActionability", event.getAlertActionability() != null ? event.getAlertActionability() : "N/A");
-        response.put("primaryFailureMode", event.getPrimaryFailureMode() != null ? event.getPrimaryFailureMode() : "N/A");
-        response.put("weatherNote", event.getWeatherCorrelationNote() != null ? event.getWeatherCorrelationNote() : "N/A");
-        response.put("analysisSource", event.getAnalysisSource() != null ? event.getAnalysisSource() : "NONE");
+        response.put("aiRiskScore", valueOrDefault(event.getAiRiskScore(), "N/A"));
+        response.put("alertPrecisionScore", valueOrDefault(event.getAlertPrecisionScore(), "N/A"));
+        response.put("alertActionability", valueOrDefault(event.getAlertActionability(), "N/A"));
+        response.put("primaryFailureMode", valueOrDefault(event.getPrimaryFailureMode(), "N/A"));
+        response.put("weatherNote", valueOrDefault(event.getWeatherCorrelationNote(), "N/A"));
+        response.put("analysisSource", valueOrDefault(event.getAnalysisSource(), "NONE"));
+        // Advisory block always carries the "not a control action" labels (ADR-003).
         response.put("aiAdvisory", AiAdvisoryWrapper.fromEvent(event));
         return ResponseEntity.status(HttpStatus.CREATED).body(response);
     }
@@ -116,7 +127,19 @@ public class SensorController {
         payload.put("wbgtWorkRestBand", weatherService.getWbgtWorkRestBand(wbgt));
         payload.put("wbgtStatus", weatherService.getWbgtStatus(wbgt));
         payload.put("isoReference", "ISO 7933:2004");
-        payload.put("source", weather.isAvailable() ? "OPENWEATHER" : "SYNTHETIC_FALLBACK");
+        if (weather.isAvailable()) {
+            payload.put("source", "OPENWEATHER");
+        } else {
+            payload.put("source", "SYNTHETIC_FALLBACK");
+        }
         return ResponseEntity.ok(payload);
+    }
+
+    /** Returns {@code value}, or {@code fallback} when the value is null (keeps the JSON shape stable). */
+    private static Object valueOrDefault(Object value, Object fallback) {
+        if (value == null) {
+            return fallback;
+        }
+        return value;
     }
 }

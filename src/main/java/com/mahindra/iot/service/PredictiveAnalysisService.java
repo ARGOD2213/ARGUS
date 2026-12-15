@@ -10,6 +10,13 @@ import org.springframework.stereotype.Service;
 
 import java.util.Optional;
 
+/**
+ * The "advisory" model step called (through AiAdvisoryWrapper) from SensorEventService.
+ *
+ * <p>Runs a LOCAL statistical model ({@link LocalPredictiveIntelligenceService}) - there is no
+ * call to an external LLM. Fallback chain on error: cached analysis -> rule-based text.
+ * Finally {@link OperationalAlertScoringService} adds precision/actionability scores.
+ */
 @Service
 @RequiredArgsConstructor
 @Slf4j
@@ -36,7 +43,10 @@ public class PredictiveAnalysisService {
         );
         event.setAiConfidence(confidence);
 
-        if (!analysisEnabled || (!"WARNING".equals(event.getStatus()) && !"CRITICAL".equals(event.getStatus()))) {
+        // The local model only runs for breaches. NORMAL readings (or analysis switched off)
+        // get a cheap rule-based summary instead.
+        boolean isBreach = "WARNING".equals(event.getStatus()) || "CRITICAL".equals(event.getStatus());
+        if (!analysisEnabled || !isBreach) {
             applyRuleBasedAnalysis(event, confidence);
             return;
         }
@@ -53,6 +63,7 @@ public class PredictiveAnalysisService {
             log.info("Local predictive analysis complete for {} - riskScore={}, confidence={}, dataPoints={}",
                 event.getDeviceId(), event.getAiRiskScore(), event.getAiConfidence(), context.dataPointsAvailable());
         } catch (Exception e) {
+            // Fallback chain: model -> last good analysis for this device (S3 cache) -> rule-based text.
             log.warn("Local predictive analysis failed for {}: {}", event.getDeviceId(), e.getMessage());
             if (!applyCachedAnalysis(event)) {
                 applyRuleBasedAnalysis(event, confidence);
@@ -72,11 +83,29 @@ public class PredictiveAnalysisService {
         event.setAiIncidentSummary(cached.analysis());
         event.setAiRecommendedAction(cached.recommendedAction());
         event.setAiPredictedFailureEta(cached.predictedFailureEta());
-        event.setAiRiskScore(cached.riskScore() != null ? cached.riskScore() : 50);
-        event.setAiRiskLevel(cached.riskLevel() != null ? cached.riskLevel() : "MEDIUM");
-        event.setAiConfidence(cached.confidence() != null ? cached.confidence() : event.getAiConfidence());
-        event.setModelRiskScore(event.getAiRiskScore() != null ? event.getAiRiskScore().doubleValue() : null);
-        event.setAnalysisSource(cached.source() != null ? cached.source() : "LOCAL_CACHE");
+
+        Integer riskScore = cached.riskScore();
+        if (riskScore == null) {
+            riskScore = 50;
+        }
+        event.setAiRiskScore(riskScore);
+        event.setModelRiskScore(riskScore.doubleValue());
+
+        String riskLevel = cached.riskLevel();
+        if (riskLevel == null) {
+            riskLevel = "MEDIUM";
+        }
+        event.setAiRiskLevel(riskLevel);
+
+        if (cached.confidence() != null) {
+            event.setAiConfidence(cached.confidence());
+        }
+
+        String source = cached.source();
+        if (source == null) {
+            source = "LOCAL_CACHE";
+        }
+        event.setAnalysisSource(source);
         return true;
     }
 
@@ -121,19 +150,41 @@ public class PredictiveAnalysisService {
             confidence = "LOW";
         }
 
+        // Bad sensor data lowers confidence by one step (HIGH -> MEDIUM, otherwise LOW).
         if (hasBadSensorData) {
-            return "HIGH".equals(confidence) ? "MEDIUM" : "LOW";
+            if ("HIGH".equals(confidence)) {
+                return "MEDIUM";
+            }
+            return "LOW";
         }
         return confidence;
     }
 
     private void applyRuleBasedAnalysis(SensorEvent event, String confidence) {
-        int score = "CRITICAL".equals(event.getStatus()) ? 85 : "WARNING".equals(event.getStatus()) ? 55 : 20;
-        String level = "CRITICAL".equals(event.getStatus()) ? "HIGH" : "WARNING".equals(event.getStatus()) ? "MEDIUM" : "LOW";
+        int score;
+        String level;
+        String failureEta;
+        if ("CRITICAL".equals(event.getStatus())) {
+            score = 85;
+            level = "HIGH";
+            failureEta = "Within 2-4 hours";
+        } else if ("WARNING".equals(event.getStatus())) {
+            score = 55;
+            level = "MEDIUM";
+            failureEta = "Within 24 hours if unaddressed";
+        } else {
+            score = 20;
+            level = "LOW";
+            failureEta = "Within 24 hours if unaddressed";
+        }
 
         event.setAiRiskScore(score);
         event.setAiRiskLevel(level);
-        event.setAiConfidence(confidence != null ? confidence : "LOW");
+        if (confidence != null) {
+            event.setAiConfidence(confidence);
+        } else {
+            event.setAiConfidence("LOW");
+        }
         event.setModelRiskScore((double) score);
         if (event.getAnalysisSource() == null || event.getAnalysisSource().isBlank()) {
             event.setAnalysisSource("RULE_BASED");
@@ -157,6 +208,6 @@ public class PredictiveAnalysisService {
             default -> "Investigate sensor reading. Inspect equipment and notify maintenance team.";
         });
 
-        event.setAiPredictedFailureEta("CRITICAL".equals(event.getStatus()) ? "Within 2-4 hours" : "Within 24 hours if unaddressed");
+        event.setAiPredictedFailureEta(failureEta);
     }
 }

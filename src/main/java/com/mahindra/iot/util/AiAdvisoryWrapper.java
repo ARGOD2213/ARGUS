@@ -62,21 +62,28 @@ public final class AiAdvisoryWrapper {
                                     Consumer<SensorEvent> advisor,
                                     Duration timeout,
                                     Executor executor) {
+        // The model works on a COPY. Even if it sets status=NORMAL or keeps writing after the
+        // timeout, the real event (and so the alert decision) is untouched.
         SensorEvent draft = event.toBuilder().build();
         CompletableFuture<Void> future;
         try {
             future = CompletableFuture.runAsync(() -> advisor.accept(draft), executor);
         } catch (RejectedExecutionException e) {
+            // Thread pool and its queue are full: skip the advisory rather than wait.
             return markUnavailable(event, REASON_OVERLOADED);
         }
 
         try {
             future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
+            // Over budget: stop waiting. cancel(true) interrupts the worker thread if it can.
             future.cancel(true);
             return markUnavailable(event, REASON_TIMEOUT);
         } catch (ExecutionException e) {
-            Throwable cause = e.getCause() != null ? e.getCause() : e;
+            Throwable cause = e.getCause();
+            if (cause == null) {
+                cause = e;
+            }
             return markUnavailable(event, REASON_ERROR + ": " + cause.getClass().getSimpleName());
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
@@ -84,6 +91,7 @@ public final class AiAdvisoryWrapper {
             return markUnavailable(event, REASON_INTERRUPTED);
         }
 
+        // Only a result that passes validation is copied back - and only advisory fields.
         Optional<String> problem = validate(draft);
         if (problem.isPresent()) {
             return markUnavailable(event, REASON_INVALID_OUTPUT + ": " + problem.get());
@@ -130,17 +138,21 @@ public final class AiAdvisoryWrapper {
     }
 
     public static Map<String, Object> fromEvent(SensorEvent event) {
-        boolean available = event.getAdvisoryStatus() == null
-                || STATUS_AVAILABLE.equals(event.getAdvisoryStatus());
+        // Old rows saved before advisoryStatus existed have no status; treat them as AVAILABLE.
+        String status = event.getAdvisoryStatus();
+        if (status == null) {
+            status = STATUS_AVAILABLE;
+        }
+        boolean available = STATUS_AVAILABLE.equals(status);
         Map<String, Object> advisory = new LinkedHashMap<>();
         advisory.put("banner", BANNER);
         advisory.put("label", LABEL);
         advisory.put("notice", NOTICE);
         advisory.put("authority", AUTHORITY);
         advisory.put("available", available);
-        advisory.put("status", event.getAdvisoryStatus() != null ? event.getAdvisoryStatus() : STATUS_AVAILABLE);
+        advisory.put("status", status);
         advisory.put("unavailableReason", event.getAdvisoryUnavailableReason());
-        advisory.put("confidence", event.getAiConfidence() != null ? event.getAiConfidence() : "LOW");
+        advisory.put("confidence", orDefault(event.getAiConfidence(), "LOW"));
         advisory.put("riskScore", event.getAiRiskScore());
         advisory.put("analysis", event.getAiIncidentSummary());
         advisory.put("summary", event.getAiIncidentSummary());
@@ -152,13 +164,20 @@ public final class AiAdvisoryWrapper {
         advisory.put("dataSource", event.getAnalysisSource());
         advisory.put("validFor", VALID_FOR);
         advisory.put("calibrated", false);
-        advisory.put("reviewStatus", event.getAiReviewStatus() != null ? event.getAiReviewStatus() : "DRAFT");
-        advisory.put("reviewedBy", event.getAiReviewedBy() != null ? event.getAiReviewedBy() : "UNASSIGNED");
+        advisory.put("reviewStatus", orDefault(event.getAiReviewStatus(), "DRAFT"));
+        advisory.put("reviewedBy", orDefault(event.getAiReviewedBy(), "UNASSIGNED"));
         advisory.put("reviewedAt", event.getAiReviewedAt());
         advisory.put("reviewNote", event.getAiReviewNote());
         advisory.put("evidenceId", event.getAiEvidenceId());
-        advisory.put("consensus", event.getAnalysisSource() != null ? event.getAnalysisSource() : event.getLlmConsensus());
+        advisory.put("consensus", orDefault(event.getAnalysisSource(), event.getLlmConsensus()));
         return advisory;
+    }
+
+    private static String orDefault(String value, String fallback) {
+        if (value == null) {
+            return fallback;
+        }
+        return value;
     }
 
     private static String markUnavailable(SensorEvent event, String reason) {

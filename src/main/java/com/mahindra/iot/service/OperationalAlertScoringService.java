@@ -3,6 +3,11 @@ package com.mahindra.iot.service;
 import com.mahindra.iot.model.SensorEvent;
 import org.springframework.stereotype.Service;
 
+/**
+ * Adds "how much should an operator trust this alert" metadata to an event:
+ * alertPrecisionScore (18-98), alertActionability (HIGH / MEDIUM / LOW), an accuracy note and
+ * a likely failure mode. Pure arithmetic - no model call, no I/O.
+ */
 @Service
 public class OperationalAlertScoringService {
 
@@ -11,11 +16,24 @@ public class OperationalAlertScoringService {
             return;
         }
 
-        int aiRiskScore = event.getAiRiskScore() != null ? event.getAiRiskScore() : 45;
+        // 45 = neutral risk when the model gave no score.
+        int aiRiskScore = 45;
+        if (event.getAiRiskScore() != null) {
+            aiRiskScore = event.getAiRiskScore();
+        }
         double thresholdSupport = thresholdSupport(event);
         double evidenceCoverage = evidenceCoverage(context);
-        double dataPenalty = context.hasBadSensorData() ? 0.14 : 0.0;
-        double maintenanceBonus = context.hasMaintHistory() ? 0.08 : 0.0;
+        double dataPenalty = 0.0;
+        if (context.hasBadSensorData()) {
+            dataPenalty = 0.14;
+        }
+        double maintenanceBonus = 0.0;
+        if (context.hasMaintHistory()) {
+            maintenanceBonus = 0.08;
+        }
+
+        // Weighted score: how far past the threshold (28) + how much evidence we have (26)
+        // + maintenance history - bad sensor data + a small share of the model risk. Clamped 18..98.
 
         int precisionScore = clampInt((int) Math.round(
             28
@@ -26,18 +44,17 @@ public class OperationalAlertScoringService {
                 + Math.min(12.0, aiRiskScore * 0.12)
         ), 18, 98);
 
-        String confidence = event.getAiConfidence() != null ? event.getAiConfidence() : "LOW";
+        String confidence = event.getAiConfidence();
+        if (confidence == null) {
+            confidence = "LOW";
+        }
         if ("HIGH".equalsIgnoreCase(confidence)) {
             precisionScore = clampInt(precisionScore + 6, 18, 98);
         } else if ("MEDIUM".equalsIgnoreCase(confidence)) {
             precisionScore = clampInt(precisionScore + 3, 18, 98);
         }
 
-        String actionability = precisionScore >= 78 || (aiRiskScore >= 80 && precisionScore >= 62)
-            ? "HIGH"
-            : precisionScore >= 55
-                ? "MEDIUM"
-                : "LOW";
+        String actionability = actionabilityFor(precisionScore, aiRiskScore);
 
         event.setAlertPrecisionScore(precisionScore);
         event.setAlertActionability(actionability);
@@ -45,6 +62,20 @@ public class OperationalAlertScoringService {
         if (event.getPrimaryFailureMode() == null || event.getPrimaryFailureMode().isBlank()) {
             event.setPrimaryFailureMode(inferFailureMode(event));
         }
+    }
+
+    /** HIGH = act now, MEDIUM = check soon, LOW = probably noise. */
+    private String actionabilityFor(int precisionScore, int aiRiskScore) {
+        if (precisionScore >= 78) {
+            return "HIGH";
+        }
+        if (aiRiskScore >= 80 && precisionScore >= 62) {
+            return "HIGH";
+        }
+        if (precisionScore >= 55) {
+            return "MEDIUM";
+        }
+        return "LOW";
     }
 
     private double thresholdSupport(SensorEvent event) {
@@ -86,22 +117,31 @@ public class OperationalAlertScoringService {
                                      SensorContextEnricher.SensorContext context,
                                      int precisionScore,
                                      String actionability) {
-        String supportText = precisionScore >= 75
-            ? "strong evidence support"
-            : precisionScore >= 55
-                ? "moderate evidence support"
-                : "limited corroboration";
+        String supportText;
+        if (precisionScore >= 75) {
+            supportText = "strong evidence support";
+        } else if (precisionScore >= 55) {
+            supportText = "moderate evidence support";
+        } else {
+            supportText = "limited corroboration";
+        }
 
-        String dataText = context.hasBadSensorData()
-            ? "Sensor quality issues reduce trust and require operator confirmation."
-            : "Sensor quality is currently acceptable.";
+        String dataText;
+        if (context.hasBadSensorData()) {
+            dataText = "Sensor quality issues reduce trust and require operator confirmation.";
+        } else {
+            dataText = "Sensor quality is currently acceptable.";
+        }
 
         return "Alert precision is " + precisionScore + "/100 with " + actionability
             + " actionability based on " + supportText + ". " + dataText;
     }
 
     private String inferFailureMode(SensorEvent event) {
-        String sensorType = event.getSensorType() == null ? "" : event.getSensorType().toUpperCase();
+        String sensorType = "";
+        if (event.getSensorType() != null) {
+            sensorType = event.getSensorType().toUpperCase();
+        }
         return switch (sensorType) {
             case "VIBRATION" -> "rotating assembly degradation";
             case "BEARING_TEMPERATURE", "TEMPERATURE" -> "thermal stress or lubrication breakdown";

@@ -6,7 +6,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import software.amazon.awssdk.services.sns.SnsClient;
-import software.amazon.awssdk.services.sns.model.*;
+import software.amazon.awssdk.services.sns.model.PublishRequest;
+import software.amazon.awssdk.services.sns.model.PublishResponse;
 
 @Service
 @RequiredArgsConstructor
@@ -18,6 +19,13 @@ public class SnsAlertService {
     @Value("${aws.sns.topic.arn:}")
     private String topicArn;
 
+    /**
+     * Publishes the alert e-mail/SMS text to the SNS topic.
+     *
+     * <p>Never throws: returns the SNS message id, or "SNS_SKIPPED" (no topic configured) or
+     * "SNS_FAILED" (AWS error). The caller stores this marker on the event, so an outage is
+     * visible in the data but never blocks the alert pipeline.
+     */
     public String publishAlert(Alert alert) {
         if (topicArn == null || topicArn.isBlank()) {
             log.warn("SNS topic ARN not configured — skipping notification");
@@ -61,14 +69,28 @@ public class SnsAlertService {
                 alert.getSeverity(),
                 alert.getDeviceId(),
                 alert.getSensorType(),
-                alert.getValue() != null ? alert.getValue() : 0.0,
-                alert.getThreshold() != null ? alert.getThreshold() : 0.0,
+                numberOrZero(alert.getValue()),
+                numberOrZero(alert.getThreshold()),
                 alert.getSeverity(),
                 alert.getTimestamp(),
-                alert.getAiSummary() != null ? alert.getAiSummary() : "N/A",
-                alert.getAiRiskScore() != null ? alert.getAiRiskScore() : "N/A",
+                textOrNa(alert.getAiSummary()),
+                textOrNa(alert.getAiRiskScore()),
                 alert.getMessage(),
-                alert.getWeatherNote() != null ? alert.getWeatherNote() : "N/A"
+                textOrNa(alert.getWeatherNote())
         );
+    }
+
+    private static double numberOrZero(Double value) {
+        if (value == null) {
+            return 0.0;
+        }
+        return value;
+    }
+
+    private static Object textOrNa(Object value) {
+        if (value == null) {
+            return "N/A";
+        }
+        return value;
     }
 }

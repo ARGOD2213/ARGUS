@@ -18,36 +18,43 @@ import software.amazon.awssdk.services.sqs.model.ReceiveMessageRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageRequest;
 import software.amazon.awssdk.services.sqs.model.SendMessageResponse;
 
-import java.util.Collections;
 import java.util.HashSet;
-import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 
+/**
+ * SQS FIFO producer and consumer for the Spring Boot API.
+ *
+ * <ul>
+ *   <li>{@link #enqueueEvent} / {@link #enqueueAlert} - send messages (never throw).</li>
+ *   <li>{@link #pollQueue} - every 10 s, read up to 10 telemetry messages and ingest them through
+ *   {@link SensorEventService#ingestEvent}.</li>
+ * </ul>
+ */
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class SqsService {
 
-    private final SqsClient sqsClient;
-    private final ObjectMapper objectMapper;
-    private final ObjectProvider<SensorEventService> sensorEventServiceProvider;
-
     private static final String ATTR_MESSAGE_GROUP_ID = "MessageGroupId";
     private static final int PROCESSED_ID_CAPACITY = 10_000;
 
-    /** Bounded, insertion-ordered set of recently ingested SQS message ids. */
-    private final Set<String> processedMessageIds = Collections.synchronizedSet(Collections.newSetFromMap(
-            new LinkedHashMap<>(256, 0.75f, false) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
-                    return size() > PROCESSED_ID_CAPACITY;
-                }
-            }));
+    private final SqsClient sqsClient;
+    private final ObjectMapper objectMapper;
+    // ObjectProvider breaks the circular dependency SensorEventService -> SqsService -> SensorEventService.
+    private final ObjectProvider<SensorEventService> sensorEventServiceProvider;
+
+    /** Message ids this instance already ingested, to skip SQS redeliveries (at-least-once). */
+    private final RecentMessageIds processedMessageIds = new RecentMessageIds(PROCESSED_ID_CAPACITY);
 
     @Value("${aws.sqs.queue.url:}")
     private String queueUrl;
+
+    /** What happened to one message; decides whether it is deleted from the queue. */
+    enum Outcome { PROCESSED, DUPLICATE, IGNORED, POISON, RETRY }
+
+    // ── CONSUMER ────────────────────────────────────────────────────────────
 
     /**
      * Polls the telemetry queue and ingests each message.
@@ -76,12 +83,13 @@ public class SqsService {
             ReceiveMessageRequest request = ReceiveMessageRequest.builder()
                     .queueUrl(queueUrl)
                     .maxNumberOfMessages(10)
-                    .waitTimeSeconds(5)
-                    .visibilityTimeout(30)
+                    .waitTimeSeconds(5)       // long polling: fewer empty (billed) receives
+                    .visibilityTimeout(30)    // hidden from other consumers for 30 s while we work
                     .attributeNamesWithStrings(ATTR_MESSAGE_GROUP_ID)
                     .build();
             messages = sqsClient.receiveMessage(request).messages();
         } catch (Exception e) {
+            // Keep the scheduler alive; the next poll tries again.
             log.warn("SQS poll error: {}", e.getMessage());
             return;
         }
@@ -92,22 +100,26 @@ public class SqsService {
     }
 
     void processBatch(List<Message> messages) {
+        // Groups that already had a failure in this batch. Skipping their later messages keeps
+        // FIFO order: message 2 of a group must never be processed before message 1.
         Set<String> blockedGroups = new HashSet<>();
-        for (Message msg : messages) {
-            String group = msg.attributesAsStrings().get(ATTR_MESSAGE_GROUP_ID);
+
+        for (Message message : messages) {
+            String group = message.attributesAsStrings().get(ATTR_MESSAGE_GROUP_ID);
             if (group != null && blockedGroups.contains(group)) {
                 log.warn("Skipping SQS message {}: earlier message in group {} failed (FIFO order kept)",
-                        msg.messageId(), group);
+                        message.messageId(), group);
                 continue;
             }
-            Outcome outcome = processMessage(msg);
+
+            Outcome outcome = processMessage(message);
             if (outcome == Outcome.RETRY) {
                 if (group != null) {
                     blockedGroups.add(group);
                 }
-                continue;
+                continue; // not deleted -> SQS redelivers it after the visibility timeout
             }
-            delete(msg);
+            delete(message);
         }
     }
 
@@ -118,28 +130,26 @@ public class SqsService {
         }
 
         JsonNode body;
+        try {
+            body = readJsonObject(message.body());
+        } catch (Exception e) {
+            logPoison(message, e.getMessage());
+            return Outcome.POISON;
+        }
+
+        if (body.hasNonNull("alertId")) {
+            // Alerts published by enqueueAlert are not telemetry; re-ingesting one would
+            // raise a new alert for the same reading and loop forever.
+            log.debug("SQS message {} is an alert record, not telemetry - not ingested", message.messageId());
+            return Outcome.IGNORED;
+        }
+
         SensorIngestRequest request;
         try {
-            body = objectMapper.readTree(message.body());
-            if (body == null || !body.isObject()) {
-                throw new IllegalArgumentException("body is not a JSON object");
-            }
-            if (body.hasNonNull("alertId")) {
-                // Alerts published by enqueueAlert are not telemetry; re-ingesting one would
-                // raise a new alert for the same reading and loop forever.
-                log.debug("SQS message {} is an alert record, not telemetry - not ingested", message.messageId());
-                return Outcome.IGNORED;
-            }
             request = objectMapper.treeToValue(body, SensorIngestRequest.class);
-            if (request.getDeviceId() == null || request.getDeviceId().isBlank()
-                    || request.getSensorType() == null || request.getSensorType().isBlank()
-                    || request.getValue() == null || !Double.isFinite(request.getValue())) {
-                throw new IllegalArgumentException("deviceId, sensorType and a finite value are required");
-            }
+            requireTelemetryFields(request);
         } catch (Exception e) {
-            String raw = message.body() == null ? "" : message.body();
-            log.error("SQS message {} is malformed, dropping: {} | body={}", message.messageId(), e.getMessage(),
-                    raw.substring(0, Math.min(100, raw.length())));
+            logPoison(message, e.getMessage());
             return Outcome.POISON;
         }
 
@@ -147,7 +157,7 @@ public class SqsService {
             log.info("SQS message received: device={}, type={}, value={}",
                     request.getDeviceId(), request.getSensorType(), request.getValue());
             sensorEventServiceProvider.getObject().ingestEvent(request);
-            rememberProcessed(message.messageId());
+            processedMessageIds.add(message.messageId());
             return Outcome.PROCESSED;
         } catch (Exception e) {
             log.error("SQS message {} ingest failed, leaving on queue for retry: {}", message.messageId(), e.getMessage());
@@ -155,32 +165,67 @@ public class SqsService {
         }
     }
 
-    private void delete(Message msg) {
-        try {
-            sqsClient.deleteMessage(DeleteMessageRequest.builder()
-                    .queueUrl(queueUrl)
-                    .receiptHandle(msg.receiptHandle())
-                    .build());
-        } catch (Exception e) {
-            log.warn("SQS delete failed for {} (will be redelivered and de-duplicated): {}", msg.messageId(), e.getMessage());
+    private JsonNode readJsonObject(String text) throws Exception {
+        JsonNode body = objectMapper.readTree(text);
+        if (body == null || !body.isObject()) {
+            throw new IllegalArgumentException("body is not a JSON object");
+        }
+        return body;
+    }
+
+    private static void requireTelemetryFields(SensorIngestRequest request) {
+        boolean missingDevice = request.getDeviceId() == null || request.getDeviceId().isBlank();
+        boolean missingType = request.getSensorType() == null || request.getSensorType().isBlank();
+        boolean badValue = request.getValue() == null || !Double.isFinite(request.getValue());
+        if (missingDevice || missingType || badValue) {
+            throw new IllegalArgumentException("deviceId, sensorType and a finite value are required");
         }
     }
 
-    private void rememberProcessed(String messageId) {
-        processedMessageIds.add(messageId);
+    private void logPoison(Message message, String reason) {
+        String raw = message.body();
+        if (raw == null) {
+            raw = "";
+        }
+        String preview = raw;
+        if (raw.length() > 100) {
+            preview = raw.substring(0, 100);
+        }
+        log.error("SQS message {} is malformed, dropping: {} | body={}", message.messageId(), reason, preview);
     }
 
-    enum Outcome { PROCESSED, DUPLICATE, IGNORED, POISON, RETRY }
+    private void delete(Message message) {
+        try {
+            sqsClient.deleteMessage(DeleteMessageRequest.builder()
+                    .queueUrl(queueUrl)
+                    .receiptHandle(message.receiptHandle())
+                    .build());
+        } catch (Exception e) {
+            log.warn("SQS delete failed for {} (will be redelivered and de-duplicated): {}",
+                    message.messageId(), e.getMessage());
+        }
+    }
 
+    // ── PRODUCER ────────────────────────────────────────────────────────────
+
+    /**
+     * Sends one reading. Group = deviceId (per-device order). Deduplication id =
+     * deviceId#timestamp, so SQS drops an identical resend within its 5-minute window.
+     *
+     * @return the SQS message id, or "SQS_SKIPPED" / "SQS_FAILED" (never throws)
+     */
     public String enqueueEvent(SensorEvent event) {
-        if (queueUrl == null || queueUrl.isBlank()) return "SQS_SKIPPED";
+        if (queueUrl == null || queueUrl.isBlank()) {
+            return "SQS_SKIPPED";
+        }
         try {
             String body = objectMapper.writeValueAsString(event);
+            String deduplicationId = event.getDeviceId() + "#" + event.getTimestamp();
             SendMessageResponse response = sqsClient.sendMessage(SendMessageRequest.builder()
                     .queueUrl(queueUrl)
                     .messageBody(body)
                     .messageGroupId(event.getDeviceId())
-                    .messageDeduplicationId(event.getDeviceId() + "#" + event.getTimestamp())
+                    .messageDeduplicationId(deduplicationId)
                     .build());
             return response.messageId();
         } catch (Exception e) {
@@ -189,8 +234,16 @@ public class SqsService {
         }
     }
 
+    /**
+     * Sends one alert. All alerts share group "ALERTS" (one ordered alert stream) and use the
+     * alert id as deduplication id.
+     *
+     * @return the SQS message id, or "SQS_SKIPPED" / "SQS_FAILED" (never throws)
+     */
     public String enqueueAlert(Alert alert) {
-        if (queueUrl == null || queueUrl.isBlank()) return "SQS_SKIPPED";
+        if (queueUrl == null || queueUrl.isBlank()) {
+            return "SQS_SKIPPED";
+        }
         try {
             String body = objectMapper.writeValueAsString(alert);
             SendMessageResponse response = sqsClient.sendMessage(SendMessageRequest.builder()
@@ -203,6 +256,33 @@ public class SqsService {
         } catch (Exception e) {
             log.error("SQS alert enqueue failed: {}", e.getMessage());
             return "SQS_FAILED";
+        }
+    }
+
+    // ── HELPER ──────────────────────────────────────────────────────────────
+
+    /**
+     * Remembers the last {@code capacity} message ids, oldest dropped first.
+     * Methods are synchronized because the scheduler thread and tests may call them.
+     */
+    static final class RecentMessageIds {
+        private final int capacity;
+        private final LinkedHashSet<String> ids = new LinkedHashSet<>();
+
+        RecentMessageIds(int capacity) {
+            this.capacity = capacity;
+        }
+
+        synchronized boolean contains(String messageId) {
+            return ids.contains(messageId);
+        }
+
+        synchronized void add(String messageId) {
+            ids.add(messageId);
+            if (ids.size() > capacity) {
+                String oldest = ids.iterator().next();
+                ids.remove(oldest);
+            }
         }
     }
 }

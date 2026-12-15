@@ -6,9 +6,9 @@ import com.mahindra.iot.enums.SensorType;
 import com.mahindra.iot.model.Alert;
 import com.mahindra.iot.model.SensorEvent;
 import com.mahindra.iot.repository.SensorEventRepository;
-import lombok.RequiredArgsConstructor;
 import com.mahindra.iot.util.AiAdvisoryWrapper;
 import jakarta.annotation.PreDestroy;
+import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.cache.annotation.CacheEvict;
@@ -18,19 +18,49 @@ import org.springframework.stereotype.Service;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.*;
+import java.util.ArrayList;
+import java.util.Deque;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * Main ingest pipeline of the Spring Boot API.
+ *
+ * <pre>
+ * ingestEvent()
+ *   1. buildEvent()        - rule verdict from ThresholdConfig (NORMAL / WARNING / CRITICAL)
+ *   2. weather enrichment  - optional
+ *   3. runAdvisory()       - local predictive model, guarded by AiAdvisoryWrapper (time budget)
+ *   4. repository.save()   - DynamoDB, required (failure -> HTTP 500, client retries)
+ *   5. cacheLiveEvent()    - Redis list + in-memory copy
+ *   6. fireAlert()         - only for WARNING / CRITICAL: SNS + SQS + second save + alert cache
+ * </pre>
+ *
+ * <p>The rule verdict from step 1 is final. The advisory (step 3) only adds text and scores; it
+ * can never suppress or change an alert.
+ */
 @Service
 @RequiredArgsConstructor
 @Slf4j
 public class SensorEventService {
+
+    private static final String DEFAULT_FACILITY_ID = "FACTORY-HYD-001";
+
+    /** Redis list with the newest readings (newest first). */
+    private static final String LIVE_KEY = "live:events";
+    /** Redis hash: deviceId -> latest alert. */
+    private static final String ALERTS_KEY = "alerts:latest";
+    private static final int MAX_LIVE = 50;
 
     private final SensorEventRepository repository;
     private final ThresholdConfig thresholdConfig;
@@ -41,21 +71,28 @@ public class SensorEventService {
     private final AdvisoryWorkflowService advisoryWorkflowService;
     private final RedisTemplate<Object, Object> redisTemplate;
 
-    private static final String LIVE_KEY   = "live:events";
-    private static final String ALERTS_KEY = "alerts:latest";
-    private static final int    MAX_LIVE   = 50;
+    // In-memory copies so the dashboard still shows data when Redis is down (per instance only).
     private final Deque<SensorEvent> liveFallback = new ConcurrentLinkedDeque<>();
     private final Map<String, Alert> alertsFallback = new ConcurrentHashMap<>();
 
     /**
-     * Bounded pool for the advisory step. If it is saturated the advisory is skipped
-     * (OVERLOADED) instead of queueing work behind a slow model; alerting is unaffected.
+     * Bounded pool for the advisory step: 2-4 threads and a queue of 64. When it is full the
+     * advisory is skipped (OVERLOADED) instead of queueing requests behind a slow model;
+     * alerting is unaffected.
      */
     private final ExecutorService advisoryExecutor = newAdvisoryExecutor();
 
     @Value("${ai.advisory.timeout-ms:2000}")
     private long advisoryTimeoutMs = 2000;
 
+    // ── INGEST ──────────────────────────────────────────────────────────────
+
+    /**
+     * Stores one reading and alerts if it breaches a threshold.
+     *
+     * <p>All read caches that depend on recent readings are cleared, so dashboards never serve
+     * data older than the newest ingest.
+     */
     @CacheEvict(value = {
             "live-dashboard",
             "device-stats",
@@ -67,170 +104,155 @@ public class SensorEventService {
             "platform-status",
             "dlq-status"
     }, allEntries = true)
-    public SensorEvent ingestEvent(SensorIngestRequest req) {
-        String timestamp = Instant.now().toString();
-        String status    = thresholdConfig.evaluate(req.getSensorType(), req.getValue());
-        SensorType type  = SensorType.fromString(req.getSensorType());
+    public SensorEvent ingestEvent(SensorIngestRequest request) {
+        String status = thresholdConfig.evaluate(request.getSensorType(), request.getValue());
+        SensorEvent event = buildEvent(request, status);
 
-        SensorEvent event = SensorEvent.builder()
-                .deviceId(req.getDeviceId())
-                .timestamp(timestamp)
-                .sensorType(req.getSensorType().toUpperCase())
-                .sensorCategory(type.getCategory())
-                .unit(req.getUnit() != null ? req.getUnit() : type.getUnit())
-                .value(req.getValue())
-                .status(status)
-                .location(req.getLocation() != null ? req.getLocation() : "unknown")
-                .facilityId(req.getFacilityId() != null ? req.getFacilityId() : "FACTORY-HYD-001")
-                .latitude(req.getLatitude())
-                .longitude(req.getLongitude())
-                .warningThreshold(thresholdConfig.getWarningThreshold(req.getSensorType()))
-                .criticalThreshold(thresholdConfig.getCriticalThreshold(req.getSensorType()))
-                .minValue(req.getMinValue())
-                .maxValue(req.getMaxValue())
-                .avgValue(req.getAvgValue())
-                .deltaFromPrevious(req.getDeltaFromPrevious())
-                .processedAt(timestamp)
-                .build();
-
-        // 1. Weather correlation
-        if (!Boolean.TRUE.equals(req.getSkipWeatherCorrelation())) {
+        // Step 2 - weather context (can be switched off per request).
+        if (!Boolean.TRUE.equals(request.getSkipWeatherCorrelation())) {
             weatherCorrelationService.enrich(event);
         }
 
-        // 2. Advisory analysis, isolated from the rule verdict: down / slow / invalid output
-        //    marks the advisory UNAVAILABLE but never blocks or changes the alert below.
-        if (Boolean.TRUE.equals(req.getSkipAiAnalysis())) {
-            AiAdvisoryWrapper.markSkipped(event);
-        } else {
-            String advisoryStatus = AiAdvisoryWrapper.runGuarded(event, predictiveAnalysisService::analyze,
-                    Duration.ofMillis(advisoryTimeoutMs), advisoryExecutor);
-            if (!AiAdvisoryWrapper.STATUS_AVAILABLE.equals(advisoryStatus)) {
-                log.warn("Advisory unavailable for device={} ({}); rule verdict {} stands",
-                        req.getDeviceId(), event.getAdvisoryUnavailableReason(), status);
-            }
-        }
+        // Step 3 - advisory analysis, isolated from the rule verdict.
+        runAdvisory(request, event, status);
 
-        // 3. Save to DynamoDB
+        // Step 4 - persist. If DynamoDB throws, the exception goes back to the caller (500)
+        // before any alert is sent, so a retry cannot produce an alert for a reading we lost.
         repository.save(event);
 
-        // 4. Push to cache (Redis + in-memory fallback)
+        // Step 5 - live dashboard cache.
         cacheLiveEvent(event);
 
-        // 5. Fire alert if threshold breached
-        if ("WARNING".equals(status) || "CRITICAL".equals(status)) {
+        // Step 6 - alert.
+        if (isAlertStatus(status)) {
             fireAlert(event);
         }
 
         log.info("Ingested: device={}, type={}, value={}, status={}",
-                req.getDeviceId(), req.getSensorType(), req.getValue(), status);
+                request.getDeviceId(), request.getSensorType(), request.getValue(), status);
         return event;
     }
 
-    private void fireAlert(SensorEvent event) {
-        String alertId = UUID.randomUUID().toString();
-        Alert alert = Alert.builder()
-                .alertId(alertId)
-                .deviceId(event.getDeviceId())
-                .sensorType(event.getSensorType())
-                .value(event.getValue())
-                .threshold(event.getWarningThreshold())
-                .severity(event.getStatus())
-                .message(String.format("[%s] %s on %s = %.2f (threshold %.2f)",
-                        event.getStatus(), event.getSensorType(), event.getDeviceId(),
-                        event.getValue(), event.getWarningThreshold()))
-                .timestamp(event.getTimestamp())
-                .weatherNote(event.getWeatherCorrelationNote())
-                .aiSummary(event.getAiIncidentSummary())
-                .aiRiskScore(event.getAiRiskScore())
-                .build();
+    private SensorEvent buildEvent(SensorIngestRequest request, String status) {
+        String timestamp = Instant.now().toString();
+        String sensorTypeName = request.getSensorType();
+        SensorType type = SensorType.fromString(sensorTypeName);
 
+        String unit = request.getUnit();
+        if (unit == null) {
+            unit = type.getUnit();
+        }
+        String location = request.getLocation();
+        if (location == null) {
+            location = "unknown";
+        }
+        String facilityId = request.getFacilityId();
+        if (facilityId == null) {
+            facilityId = DEFAULT_FACILITY_ID;
+        }
+
+        return SensorEvent.builder()
+                .deviceId(request.getDeviceId())
+                .timestamp(timestamp)
+                .sensorType(sensorTypeName.toUpperCase())
+                .sensorCategory(type.getCategory())
+                .unit(unit)
+                .value(request.getValue())
+                .status(status)
+                .location(location)
+                .facilityId(facilityId)
+                .latitude(request.getLatitude())
+                .longitude(request.getLongitude())
+                .warningThreshold(thresholdConfig.getWarningThreshold(sensorTypeName))
+                .criticalThreshold(thresholdConfig.getCriticalThreshold(sensorTypeName))
+                .minValue(request.getMinValue())
+                .maxValue(request.getMaxValue())
+                .avgValue(request.getAvgValue())
+                .deltaFromPrevious(request.getDeltaFromPrevious())
+                .processedAt(timestamp)
+                .build();
+    }
+
+    /**
+     * Runs the predictive model through {@link AiAdvisoryWrapper#runGuarded}: the model works on
+     * a copy of the event, with a time budget. If it is down, slow or returns invalid output the
+     * advisory is marked UNAVAILABLE and the alert still goes out unchanged.
+     */
+    private void runAdvisory(SensorIngestRequest request, SensorEvent event, String ruleStatus) {
+        if (Boolean.TRUE.equals(request.getSkipAiAnalysis())) {
+            AiAdvisoryWrapper.markSkipped(event);
+            return;
+        }
+        Duration timeBudget = Duration.ofMillis(advisoryTimeoutMs);
+        String advisoryStatus = AiAdvisoryWrapper.runGuarded(
+                event, predictiveAnalysisService::analyze, timeBudget, advisoryExecutor);
+
+        if (!AiAdvisoryWrapper.STATUS_AVAILABLE.equals(advisoryStatus)) {
+            log.warn("Advisory unavailable for device={} ({}); rule verdict {} stands",
+                    request.getDeviceId(), event.getAdvisoryUnavailableReason(), ruleStatus);
+        }
+    }
+
+    private static boolean isAlertStatus(String status) {
+        return ThresholdConfig.WARNING.equals(status) || ThresholdConfig.CRITICAL.equals(status);
+    }
+
+    // ── ALERT ───────────────────────────────────────────────────────────────
+
+    private void fireAlert(SensorEvent event) {
+        Alert alert = buildAlert(event);
+
+        // Both services catch their own errors and return a marker (SNS_FAILED / SQS_FAILED)
+        // instead of throwing, so a notification outage never fails the ingest.
         String snsId = snsAlertService.publishAlert(alert);
         String sqsId = sqsService.enqueueAlert(alert);
         alert.setSnsMessageId(snsId);
         alert.setSqsMessageId(sqsId);
 
-        event.setAlertId(alertId);
+        event.setAlertId(alert.getAlertId());
         event.setSnsMessageId(snsId);
         event.setSqsMessageId(sqsId);
         advisoryWorkflowService.initializeDraftEvidence(event);
+
+        // Same deviceId + timestamp key as step 4, so this overwrites that row with the alert ids.
         repository.save(event);
 
         cacheAlert(event.getDeviceId(), alert);
         log.warn("ALERT: alertId={}, device={}, severity={}, riskScore={}",
-                alertId, event.getDeviceId(), event.getStatus(), event.getAiRiskScore());
+                alert.getAlertId(), event.getDeviceId(), event.getStatus(), event.getAiRiskScore());
     }
 
-    @PreDestroy
-    void shutdownAdvisoryExecutor() {
-        advisoryExecutor.shutdownNow();
+    private Alert buildAlert(SensorEvent event) {
+        String message = String.format("[%s] %s on %s = %.2f (threshold %.2f)",
+                event.getStatus(), event.getSensorType(), event.getDeviceId(),
+                event.getValue(), event.getWarningThreshold());
+
+        return Alert.builder()
+                .alertId(UUID.randomUUID().toString())
+                .deviceId(event.getDeviceId())
+                .sensorType(event.getSensorType())
+                .value(event.getValue())
+                .threshold(event.getWarningThreshold())
+                .severity(event.getStatus())
+                .message(message)
+                .timestamp(event.getTimestamp())
+                .weatherNote(event.getWeatherCorrelationNote())
+                .aiSummary(event.getAiIncidentSummary())
+                .aiRiskScore(event.getAiRiskScore())
+                .build();
     }
 
-    private static ExecutorService newAdvisoryExecutor() {
-        AtomicInteger counter = new AtomicInteger();
-        return new ThreadPoolExecutor(2, 4, 60, TimeUnit.SECONDS, new ArrayBlockingQueue<>(64), runnable -> {
-            Thread thread = new Thread(runnable, "advisory-" + counter.incrementAndGet());
-            thread.setDaemon(true);
-            return thread;
-        }, new ThreadPoolExecutor.AbortPolicy());
-    }
-
-    @Cacheable("live-dashboard")
-    public List<Object> getLiveDashboard() {
-        try {
-            List<Object> events = redisTemplate.opsForList().range(LIVE_KEY, 0, MAX_LIVE - 1);
-            if (events != null && !events.isEmpty()) {
-                return events;
-            }
-        } catch (Exception e) {
-            log.debug("Redis live dashboard unavailable, serving in-memory fallback: {}", e.getMessage());
-        }
-        return liveFallback.stream().map(e -> (Object) e).toList();
-    }
-
-    @Cacheable(value = "device-stats", key = "#deviceId")
-    public Map<String, Object> getDeviceStats(String deviceId) {
-        List<SensorEvent> events = repository.findByDeviceId(deviceId);
-        long warnings  = events.stream().filter(e -> "WARNING".equals(e.getStatus())).count();
-        long criticals = events.stream().filter(e -> "CRITICAL".equals(e.getStatus())).count();
-        OptionalDouble avg = events.stream().mapToDouble(SensorEvent::getValue).average();
-        return Map.of(
-                "deviceId", deviceId,
-                "totalEvents", events.size(),
-                "warnings", warnings,
-                "criticals", criticals,
-                "averageValue", avg.orElse(0.0),
-                "latestEvent", events.isEmpty() ? "N/A" : events.get(0).getTimestamp()
-        );
-    }
-
-    @Cacheable("alert-history")
-    public Map<Object, Object> getAlertHistory() {
-        try {
-            Map<Object, Object> alerts = redisTemplate.opsForHash().entries(ALERTS_KEY);
-            if (alerts != null && !alerts.isEmpty()) {
-                return alerts;
-            }
-        } catch (Exception e) {
-            log.debug("Redis alert history unavailable, serving in-memory fallback: {}", e.getMessage());
-        }
-
-        Map<Object, Object> copy = new HashMap<>();
-        alertsFallback.forEach(copy::put);
-        return copy;
-    }
-
-    public List<SensorEvent> getDeviceHistory(String deviceId) {
-        return repository.findByDeviceId(deviceId);
-    }
+    // ── CACHES ──────────────────────────────────────────────────────────────
 
     private void cacheLiveEvent(SensorEvent event) {
+        // In-memory copy first, so it is there even if Redis fails below.
         liveFallback.addFirst(event);
         while (liveFallback.size() > MAX_LIVE) {
             liveFallback.pollLast();
         }
 
         try {
+            // LPUSH + LTRIM keeps only the newest MAX_LIVE readings in Redis.
             redisTemplate.opsForList().leftPush(LIVE_KEY, event);
             redisTemplate.opsForList().trim(LIVE_KEY, 0, MAX_LIVE - 1);
         } catch (Exception e) {
@@ -245,5 +267,97 @@ public class SensorEventService {
         } catch (Exception e) {
             log.debug("Redis alert cache write failed, using in-memory fallback only: {}", e.getMessage());
         }
+    }
+
+    // ── READS ───────────────────────────────────────────────────────────────
+
+    @Cacheable("live-dashboard")
+    public List<Object> getLiveDashboard() {
+        try {
+            List<Object> events = redisTemplate.opsForList().range(LIVE_KEY, 0, MAX_LIVE - 1);
+            if (events != null && !events.isEmpty()) {
+                return events;
+            }
+        } catch (Exception e) {
+            log.debug("Redis live dashboard unavailable, serving in-memory fallback: {}", e.getMessage());
+        }
+        return new ArrayList<>(liveFallback);
+    }
+
+    @Cacheable(value = "device-stats", key = "#deviceId")
+    public Map<String, Object> getDeviceStats(String deviceId) {
+        List<SensorEvent> events = repository.findByDeviceId(deviceId);
+
+        long warnings = 0;
+        long criticals = 0;
+        double sum = 0;
+        for (SensorEvent event : events) {
+            if (ThresholdConfig.WARNING.equals(event.getStatus())) {
+                warnings++;
+            }
+            if (ThresholdConfig.CRITICAL.equals(event.getStatus())) {
+                criticals++;
+            }
+            sum += event.getValue();
+        }
+
+        double averageValue = 0.0;
+        String latestEvent = "N/A";
+        if (!events.isEmpty()) {
+            averageValue = sum / events.size();
+            latestEvent = events.get(0).getTimestamp();
+        }
+
+        return Map.of(
+                "deviceId", deviceId,
+                "totalEvents", events.size(),
+                "warnings", warnings,
+                "criticals", criticals,
+                "averageValue", averageValue,
+                "latestEvent", latestEvent
+        );
+    }
+
+    @Cacheable("alert-history")
+    public Map<Object, Object> getAlertHistory() {
+        try {
+            Map<Object, Object> alerts = redisTemplate.opsForHash().entries(ALERTS_KEY);
+            if (alerts != null && !alerts.isEmpty()) {
+                return alerts;
+            }
+        } catch (Exception e) {
+            log.debug("Redis alert history unavailable, serving in-memory fallback: {}", e.getMessage());
+        }
+        return new HashMap<>(alertsFallback);
+    }
+
+    public List<SensorEvent> getDeviceHistory(String deviceId) {
+        return repository.findByDeviceId(deviceId);
+    }
+
+    // ── ADVISORY THREAD POOL ────────────────────────────────────────────────
+
+    @PreDestroy
+    void shutdownAdvisoryExecutor() {
+        advisoryExecutor.shutdownNow();
+    }
+
+    private static ExecutorService newAdvisoryExecutor() {
+        int corePoolSize = 2;
+        int maxPoolSize = 4;
+        int queueCapacity = 64;
+        AtomicInteger threadNumber = new AtomicInteger();
+
+        ThreadFactory threadFactory = runnable -> {
+            Thread thread = new Thread(runnable, "advisory-" + threadNumber.incrementAndGet());
+            // Daemon: a stuck model call must never keep the JVM from shutting down.
+            thread.setDaemon(true);
+            return thread;
+        };
+
+        // AbortPolicy throws RejectedExecutionException when full; AiAdvisoryWrapper turns that
+        // into advisory status OVERLOADED.
+        return new ThreadPoolExecutor(corePoolSize, maxPoolSize, 60, TimeUnit.SECONDS,
+                new ArrayBlockingQueue<>(queueCapacity), threadFactory, new ThreadPoolExecutor.AbortPolicy());
     }
 }
