@@ -146,7 +146,9 @@ must tolerate duplicates.
 
 - `mvn -B verify`: unit tests (Mockito, no Spring context) for thresholds, scoring,
   advisory wrapper, ingest orchestration, SQS/SNS services; WebMvc slice tests for
-  security and the review workflow. JaCoCo report in `target/site/jacoco`.
+  security and the review workflow; one full-context smoke test with mocked AWS clients.
+  JaCoCo report in `target/site/jacoco`.
 - `python3 -I -m unittest discover -s tests/python -t tests/python`: Lambda handler and
-  edge agent with in-memory stand-ins for S3, SNS, DynamoDB and SQS (no boto3 needed).
+  edge agent and ops control Lambda with in-memory stand-ins for S3, SNS, DynamoDB, SQS,
+  EC2 and SSM (no boto3 needed).
 - CI runs both on every push / PR without secrets.
