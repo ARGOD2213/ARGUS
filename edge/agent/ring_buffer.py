@@ -66,13 +66,14 @@ class RingBuffer:
     def get_unreplayed(self, limit: int = 100) -> List[dict]:
         """
         Return up to `limit` events not yet replayed to SQS.
-        Oldest first to preserve chronological replay order.
+        Oldest first (by insertion id, not by second-resolution created_at,
+        so events written in the same second keep their arrival order).
         """
         try:
             with self._conn() as conn:
                 rows = conn.execute(
                     "SELECT id, event_json FROM sensor_events "
-                    "WHERE replayed = 0 ORDER BY created_at ASC LIMIT ?",
+                    "WHERE replayed = 0 ORDER BY id ASC LIMIT ?",
                     (limit,),
                 ).fetchall()
             return [{"_buf_id": row["id"], **json.loads(row["event_json"])} for row in rows]

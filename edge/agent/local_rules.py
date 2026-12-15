@@ -83,7 +83,10 @@ class LocalRuleEngine:
 
     def _evaluate_rule(self, rule: dict, event: dict) -> Optional[dict]:
         sensor_type = str(event.get("sensor_type", "")).upper()
-        sensor_value = float(event.get("sensor_value", 0))
+        try:
+            sensor_value = float(event.get("sensor_value"))
+        except (TypeError, ValueError):
+            return None
         machine_class = str(event.get("machine_class", "")).upper()
 
         rule_sensor_type = str(rule.get("sensor_type") or rule.get("sensor") or "").upper()

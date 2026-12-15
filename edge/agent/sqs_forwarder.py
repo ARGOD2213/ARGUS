@@ -4,16 +4,28 @@ Forwards normalised events from ring buffer to SQS iot-events.fifo.
 Runs in a background thread, drains unreplayed buffer events.
 Handles connectivity failures gracefully - events stay in buffer.
 """
+import hashlib
 import json
 import logging
 import time
-import uuid
 
 import boto3
 
 from .config import AWS_ACCESS_KEY_ID, AWS_REGION, AWS_SECRET_ACCESS_KEY, SQS_QUEUE_URL
 
 log = logging.getLogger(__name__)
+
+
+def dedup_id(body: dict) -> str:
+    """
+    Content-based FIFO deduplication id.
+
+    The same buffered event always yields the same id, so a batch that is re-sent
+    after an ambiguous failure (e.g. a timeout after SQS accepted it) is dropped by
+    SQS FIFO deduplication (5-minute window) instead of being delivered twice.
+    """
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 class SqsForwarder:
@@ -55,7 +67,7 @@ class SqsForwarder:
                     "Id": str(buf_id),
                     "MessageBody": json.dumps(body),
                     "MessageGroupId": body.get("machine_id", "default"),
-                    "MessageDeduplicationId": str(uuid.uuid4()),
+                    "MessageDeduplicationId": dedup_id(body),
                 }
             )
 

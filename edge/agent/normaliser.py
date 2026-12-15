@@ -6,6 +6,7 @@ Validates all required fields before forwarding.
 ADR-002: read-only from OT, no write path to PLC/DCS.
 """
 import logging
+import math
 import time
 from datetime import datetime, timezone
 from typing import Any, Optional
@@ -94,6 +95,9 @@ def normalise(raw_payload: dict, mqtt_topic: str = "") -> Optional[dict]:
             log.warning("normalise: no value in %s", raw_payload)
             return None
         sensor_value = float(value)
+        if not math.isfinite(sensor_value):
+            log.warning("normalise: non-finite value in %s", raw_payload)
+            return None
 
         raw_unit = str(_pick_first(raw_payload, "unit", "sensor_unit") or "").strip().lower()
         sensor_unit = UNIT_MAP.get(raw_unit, raw_unit or "unknown")
@@ -142,7 +146,11 @@ def _parse_timestamp(ts_raw: Any) -> int:
     if ts_raw is None:
         return int(time.time())
     if isinstance(ts_raw, str):
-        return int(datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).timestamp())
+        parsed = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+        if parsed.tzinfo is None:
+            # Naive timestamps are treated as UTC, never as the edge PC's local time.
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return int(parsed.timestamp())
 
     ts_value = float(ts_raw)
     if ts_value > 1e10:
