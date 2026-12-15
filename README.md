@@ -254,7 +254,7 @@ python3 -I -m unittest discover -s tests/python -t tests/python   # Lambda rule 
 | `SensorControllerSecurityTest`, `AlertWorkflowControllerTest` | 401 without credentials, ProblemDetail validation errors, review state machine 404/409 |
 | `ApplicationContextSmokeTest` | Whole Spring context boots with mocked AWS clients; health public, API protected |
 | `tests/python/test_rule_engine.py` | Rule matching, dedup window, partial batch failures, FIFO ordering, dedup release on publish failure, stale rulepack fallback |
-| `tests/python/test_edge_*.py` | Ring buffer order/purge/restart, normaliser, offline rules parity with `rules.json`, idempotent re-send, MQTT callback (local rules only while the cloud is unreachable) |
+| `tests/python/test_edge_*.py` | Ring buffer order/purge/restart, normaliser, offline rules parity with `rules.json`, idempotent re-send, MQTT callback (local rules only while the cloud is unreachable), health beacon partial failures and its heartbeat contract with the ops Lambda |
 | `tests/python/test_ops_control.py` | Ops Lambda auth (constant-time, empty/invalid passwords rejected), start/stop routing, uptime past 24 h, paginated heartbeat lookup |
 
 CI (`.github/workflows/ci.yml`) runs both suites on every push and pull request.
