@@ -642,12 +642,12 @@ mvn -q -DskipTests package
 java -jar target/iot-alert-engine-2.0.0.jar      # http://localhost:8080
 ```
 
-Tests need no AWS account or keys (AWS clients and models are mocks or stand-ins; the Gemini
+Tests need no AWS account or keys (AWS clients are mocks, or real clients with dummy credentials that are never called; models are stand-ins; the Gemini
 client talks to `MockRestServiceServer`, never the real API). One test class
 uses LocalStack in Docker and is skipped when Docker is not available.
 
 ```bash
-mvn -B verify                                                     # 134 Java tests + JaCoCo report
+mvn -B verify                                                     # 135 Java tests + JaCoCo report
 python3 -I -m unittest discover -s tests/python -t tests/python   # 74 Python tests
 ```
 
@@ -670,6 +670,7 @@ python3 -I -m unittest discover -s tests/python -t tests/python   # 74 Python te
 | `SensorControllerSecurityTest`, `SecurityConfigTest` | 401 rules, public endpoints, validation ProblemDetail, blank/default password refused |
 | `OperationalAlertScoringServiceTest`, `PredictiveAnalysisServiceTest` | Precision score bounds; model -> cache -> rule-based fallback |
 | `ApplicationContextSmokeTest` | The whole Spring context starts with mocked AWS clients |
+| `ProductionWiringTest` | The context starts with the real AWS clients from `AwsConfig`, Athena and predictive analysis on (production defaults), dummy credentials, no outside call; catches wiring bugs that mocks hide |
 | `tests/python/test_rule_engine.py` | Rule matching, dedup window and takeover, partial batch failures, FIFO group skip, dedup release on SNS failure, poison drop, stale rule pack fallback |
 | `tests/python/test_edge_*.py` | Ring buffer order/purge/restart, normaliser, local rules parity with `rules.json`, idempotent resend, partial batch send, MQTT callback, health beacon |
 | `tests/python/test_ops_control.py` | Ops Lambda auth (constant time, empty/invalid rejected), start/stop routing, heartbeat lookup |
