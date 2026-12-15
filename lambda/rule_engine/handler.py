@@ -61,12 +61,18 @@ def _load_rules_config(force_refresh: bool = False) -> Dict[str, Any]:
     if not force_refresh and _RULE_CACHE and (now - _RULE_CACHE_TS) < _RULE_CACHE_TTL_SECONDS:
         return _RULE_CACHE
 
-    response = S3_CLIENT.get_object(Bucket=RULES_BUCKET, Key=RULES_KEY)
-    body = response["Body"].read().decode("utf-8")
-    config = json.loads(body)
-
-    if "rules" not in config or not isinstance(config["rules"], list):
-        raise ValueError("rules.json must contain a top-level 'rules' array")
+    try:
+        response = S3_CLIENT.get_object(Bucket=RULES_BUCKET, Key=RULES_KEY)
+        body = response["Body"].read().decode("utf-8")
+        config = json.loads(body)
+        if not isinstance(config, dict) or not isinstance(config.get("rules"), list):
+            raise ValueError("rules.json must contain a top-level 'rules' array")
+    except Exception:  # pylint: disable=broad-except
+        if _RULE_CACHE:
+            # Keep evaluating with the last good rulepack rather than failing every record.
+            LOGGER.exception("Rules refresh failed; continuing with cached rulepack")
+            return _RULE_CACHE
+        raise
 
     _RULE_CACHE = config
     _RULE_CACHE_TS = now
@@ -234,6 +240,16 @@ def _dedup_pass(dedup_key: str, window_seconds: int) -> bool:
         raise
 
 
+def _dedup_release(dedup_key: str) -> None:
+    """Undo a dedup claim so a retried record is not suppressed by its own failed attempt."""
+    if not DEDUP_TABLE:
+        return
+    try:
+        DDB_CLIENT.delete_item(TableName=DEDUP_TABLE, Key={"dedup_key": {"S": dedup_key}})
+    except ClientError:
+        LOGGER.exception("Could not release dedup key %s; retry may be suppressed until it expires", dedup_key)
+
+
 def _build_alert(event: Dict[str, Any], matched_rules: List[Dict[str, Any]]) -> Dict[str, Any]:
     top_rule = _pick_highest_severity_rule(matched_rules)
     severity = _upper_or_empty(top_rule.get("severity"))
@@ -307,7 +323,70 @@ def _iter_records(event: Dict[str, Any]) -> List[Dict[str, Any]]:
     return [event]
 
 
+class PoisonRecord(Exception):
+    """A record that can never be processed (malformed body); retrying will not help."""
+
+
+def _message_group(record: Dict[str, Any]) -> Optional[str]:
+    attributes = record.get("attributes")
+    if isinstance(attributes, dict):
+        return attributes.get("MessageGroupId")
+    return None
+
+
+def _process_record(record: Dict[str, Any], rules: List[Dict[str, Any]], min_severity: str,
+                    dedup_window: int, summary: Dict[str, int]) -> None:
+    try:
+        payload = _extract_payload(record)
+    except (json.JSONDecodeError, TypeError) as exc:
+        raise PoisonRecord(str(exc)) from exc
+    canonical = _canonicalize_event(payload)
+
+    matched_rules = [rule for rule in rules if _rule_matches(rule, canonical)]
+    if not matched_rules:
+        summary["no_rule_match"] += 1
+        return
+
+    alert = _build_alert(canonical, matched_rules)
+    severity = alert["severity"]
+
+    if not _should_publish(severity, min_severity):
+        summary["alerts_below_min_severity"] += 1
+        return
+
+    key = _dedup_key(canonical, severity)
+    if not _dedup_pass(key, dedup_window):
+        summary["alerts_dedup_suppressed"] += 1
+        return
+
+    try:
+        message_id = _publish_alert(alert)
+    except Exception:
+        _dedup_release(key)
+        raise
+    summary["alerts_published"] += 1
+    LOGGER.info("Published alert %s (%s)", message_id, alert["alert_id"])
+
+    try:
+        _persist_alert(alert)
+    except Exception:  # pylint: disable=broad-except
+        # Operators were already notified; retrying would only be suppressed by dedup
+        # (or, without dedup, notify twice). Record and move on.
+        summary["persist_failures"] += 1
+        LOGGER.exception("Alert %s published but not persisted", alert["alert_id"])
+
+
 def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
+    """
+    SQS (FIFO) -> rules -> dedup -> SNS + DynamoDB.
+
+    Returns the SQS partial-batch shape {"batchItemFailures": [...]} (requires
+    ReportBatchItemFailures on the event source mapping) so that only records that
+    failed for a transient reason are redelivered. Malformed records are counted and
+    dropped. For FIFO queues, once a record of a message group fails, every later
+    record of that group in the batch is also returned as failed, unprocessed, so the
+    group is retried in its original order.
+    """
     config = _load_rules_config()
     rules = config.get("rules", [])
     min_severity = _min_publish_severity(config)
@@ -319,42 +398,41 @@ def lambda_handler(event: Dict[str, Any], context: Any) -> Dict[str, Any]:
         "alerts_dedup_suppressed": 0,
         "alerts_below_min_severity": 0,
         "no_rule_match": 0,
-        "parse_failures": 0
+        "parse_failures": 0,
+        "retryable_failures": 0,
+        "persist_failures": 0,
+        "skipped_for_group_order": 0
     }
+    batch_item_failures: List[Dict[str, str]] = []
+    failed_groups = set()
 
     for record in _iter_records(event):
         summary["records_received"] += 1
+        message_id = record.get("messageId")
+        group = _message_group(record)
+
+        if group is not None and group in failed_groups:
+            summary["skipped_for_group_order"] += 1
+            if message_id:
+                batch_item_failures.append({"itemIdentifier": message_id})
+            continue
+
         try:
-            payload = _extract_payload(record)
-            canonical = _canonicalize_event(payload)
-
-            matched_rules = [rule for rule in rules if _rule_matches(rule, canonical)]
-            if not matched_rules:
-                summary["no_rule_match"] += 1
-                continue
-
-            alert = _build_alert(canonical, matched_rules)
-            severity = alert["severity"]
-
-            if not _should_publish(severity, min_severity):
-                summary["alerts_below_min_severity"] += 1
-                continue
-
-            key = _dedup_key(canonical, severity)
-            if not _dedup_pass(key, dedup_window):
-                summary["alerts_dedup_suppressed"] += 1
-                continue
-
-            message_id = _publish_alert(alert)
-            _persist_alert(alert)
-            summary["alerts_published"] += 1
-            LOGGER.info("Published alert %s (%s)", message_id, alert["alert_id"])
-
-        except Exception as exc:  # pylint: disable=broad-except
+            _process_record(record, rules, min_severity, dedup_window, summary)
+        except PoisonRecord as exc:
             summary["parse_failures"] += 1
-            LOGGER.exception("Record processing failed: %s", exc)
+            LOGGER.error("Dropping malformed record %s: %s", message_id, exc)
+        except Exception as exc:  # pylint: disable=broad-except
+            summary["retryable_failures"] += 1
+            LOGGER.exception("Record %s failed, will be retried: %s", message_id, exc)
+            if message_id:
+                batch_item_failures.append({"itemIdentifier": message_id})
+            if group is not None:
+                failed_groups.add(group)
 
+    LOGGER.info("Rule engine summary: %s", json.dumps(summary))
     return {
         "statusCode": 200,
-        "body": json.dumps(summary)
+        "body": json.dumps(summary),
+        "batchItemFailures": batch_item_failures
     }

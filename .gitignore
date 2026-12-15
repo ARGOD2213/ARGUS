@@ -23,3 +23,7 @@ docs/SPRINT1_STRICT_AUDIT_PROMPT.md
 build/
 .vscode/
 node_modules
+
+# Python caches
+__pycache__/
+.pytest_cache/

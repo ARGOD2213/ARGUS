@@ -21,6 +21,7 @@ if ($existing.EventSourceMappings -and $existing.EventSourceMappings.Count -gt 0
     aws lambda update-event-source-mapping `
         --uuid "$uuid" `
         --batch-size $BatchSize `
+        --function-response-types ReportBatchItemFailures `
         --enabled `
         --region "$Region" | Out-Null
     Write-Host "Updated mapping UUID: $uuid"
@@ -30,6 +31,7 @@ if ($existing.EventSourceMappings -and $existing.EventSourceMappings.Count -gt 0
         --function-name "$FunctionName" `
         --event-source-arn "$QueueArn" `
         --batch-size $BatchSize `
+        --function-response-types ReportBatchItemFailures `
         --enabled `
         --region "$Region" `
         --output json | ConvertFrom-Json
