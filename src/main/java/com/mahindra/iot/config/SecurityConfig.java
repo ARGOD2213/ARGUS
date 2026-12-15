@@ -23,6 +23,11 @@ public class SecurityConfig {
     @Value("${argus.dashboard.password}")
     private String password;
 
+    @Value("${platform.environment:demo}")
+    private String environment;
+
+    private static final String DEFAULT_PASSWORD = "changeme";
+
     @Bean
     public SecurityFilterChain filterChain(HttpSecurity http) throws Exception {
         http
@@ -43,6 +48,7 @@ public class SecurityConfig {
 
     @Bean
     public UserDetailsService users() {
+        validateDashboardPassword(password, environment);
         UserDetails user = User.builder()
                 .username(username)
                 .password("{noop}" + password)
@@ -50,4 +56,25 @@ public class SecurityConfig {
                 .build();
         return new InMemoryUserDetailsManager(user);
     }
+
+    /**
+     * Refuses to start with no dashboard password, or with the shipped default outside a
+     * demo/local environment; the default only produces a warning in demo mode.
+     */
+    static void validateDashboardPassword(String password, String environment) {
+        if (password == null || password.isBlank()) {
+            throw new IllegalStateException("argus.dashboard.password (ARGUS_DASHBOARD_PASS) must be set");
+        }
+        if (DEFAULT_PASSWORD.equals(password)) {
+            String env = environment == null ? "" : environment.trim().toLowerCase();
+            if (!env.equals("demo") && !env.equals("local")) {
+                throw new IllegalStateException(
+                        "Default dashboard password is not allowed in environment '" + environment
+                                + "'; set ARGUS_DASHBOARD_PASS");
+            }
+            LOG.warn("Dashboard is using the default password; set ARGUS_DASHBOARD_PASS before exposing it");
+        }
+    }
+
+    private static final org.slf4j.Logger LOG = org.slf4j.LoggerFactory.getLogger(SecurityConfig.class);
 }
