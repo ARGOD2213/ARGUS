@@ -8,6 +8,7 @@ back to plant control systems (ADR-002).
 This README is a knowledge-transfer (KT) document. It explains what each part does, how a
 request flows through the code, and the questions an interviewer is likely to ask about it.
 Short Q&A versions live in [`docs/INTERVIEW-NOTES.md`](docs/INTERVIEW-NOTES.md).
+Common interview questions answered from this code, with exact class, function and test names: [`docs/INTERVIEW-QA.md`](docs/INTERVIEW-QA.md).
 
 ---
 
