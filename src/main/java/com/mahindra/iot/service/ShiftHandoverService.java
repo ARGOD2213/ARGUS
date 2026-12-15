@@ -1,5 +1,7 @@
 package com.mahindra.iot.service;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import software.amazon.awssdk.core.sync.RequestBody;
@@ -20,10 +22,13 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.stream.Collectors;
 
 @Service
 public class ShiftHandoverService {
+
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final DynamoDbClient dynamo;
     private final S3Client s3;
@@ -51,24 +56,18 @@ public class ShiftHandoverService {
         Instant shiftStart = Instant.now().minusSeconds(shiftHours * 3600L);
         String shiftStartStr = shiftStart.toString();
 
-        ScanResponse scan = dynamo.scan(ScanRequest.builder()
-            .tableName(table)
-            .filterExpression(
-                "#ts >= :start AND attribute_exists(alertId) AND attribute_not_exists(recordType)")
-            .expressionAttributeNames(Map.of("#ts", "timestamp"))
-            .expressionAttributeValues(Map.of(
-                ":start", AttributeValue.fromS(shiftStartStr)))
-            .build());
+        List<Map<String, AttributeValue>> alerts = scanAlertsSince(shiftStartStr);
 
-        List<Map<String, AttributeValue>> alerts = scan.items();
-        long critical = alerts.stream()
-            .filter(a -> "CRITICAL".equals(strVal(a, "status")))
-            .count();
-        long acknowledged = alerts.stream()
-            .map(a -> strVal(a, "alertId"))
-            .filter(id -> !id.isBlank())
-            .filter(ackService::isAcknowledged)
-            .count();
+        long critical = 0;
+        long acknowledged = 0;
+        for (Map<String, AttributeValue> alert : alerts) {
+            if ("CRITICAL".equals(strVal(alert, "status"))) {
+                critical++;
+            }
+            if (isAcknowledged(alert)) {
+                acknowledged++;
+            }
+        }
         long open = alerts.size() - acknowledged;
 
         Map<String, Long> machineCounts = alerts.stream()
@@ -113,23 +112,63 @@ public class ShiftHandoverService {
     }
 
     /**
+     * Alert rows (not acknowledgement audit rows) written since {@code since}. A filtered scan
+     * returns at most 1 MB per call before filtering, so we follow LastEvaluatedKey to the end.
+     */
+    private List<Map<String, AttributeValue>> scanAlertsSince(String since) {
+        List<Map<String, AttributeValue>> alerts = new ArrayList<>();
+        Map<String, AttributeValue> startKey = null;
+        do {
+            ScanRequest.Builder request = ScanRequest.builder()
+                .tableName(table)
+                .filterExpression(
+                    "#ts >= :start AND attribute_exists(alertId) AND attribute_not_exists(recordType)")
+                .expressionAttributeNames(Map.of("#ts", "timestamp"))
+                .expressionAttributeValues(Map.of(":start", AttributeValue.fromS(since)));
+            if (startKey != null) {
+                request.exclusiveStartKey(startKey);
+            }
+            ScanResponse page = dynamo.scan(request.build());
+            alerts.addAll(page.items());
+            startKey = page.lastEvaluatedKey();
+        } while (startKey != null && !startKey.isEmpty());
+        return alerts;
+    }
+
+    /**
+     * The alert row carries ackStatus once acknowledged, so most checks need no extra read.
+     * Older acknowledgements exist only as audit rows, which the ack service still looks up.
+     */
+    private boolean isAcknowledged(Map<String, AttributeValue> alert) {
+        if (!strVal(alert, "ackStatus").isBlank()) {
+            return true;
+        }
+        String alertId = strVal(alert, "alertId");
+        return !alertId.isBlank() && ackService.isAcknowledged(alertId);
+    }
+
+    /**
      * Save an operator handover note to S3.
      */
     public void saveNote(String operatorId, String note) {
         String date = LocalDate.now(ZoneOffset.UTC).toString();
         String epoch = String.valueOf(Instant.now().getEpochSecond());
-        String key = "handover/" + date + "/note_" + epoch + ".json";
-        String payload = """
-            {
-              "operatorId": "%s",
-              "note": "%s",
-              "timestamp": "%s",
-              "type": "HANDOVER_NOTE"
-            }
-            """.formatted(
-                operatorId.replace("\"", "'"),
-                note.replace("\"", "'").replace("\n", " "),
-                Instant.now().toString());
+        // The random suffix keeps two notes saved in the same second from overwriting each other.
+        String key = "handover/" + date + "/note_" + epoch + "_" + UUID.randomUUID().toString().substring(0, 8) + ".json";
+
+        // Built with Jackson so quotes, backslashes and line breaks in the note are escaped
+        // correctly and the stored file is always valid JSON.
+        Map<String, String> body = new LinkedHashMap<>();
+        body.put("operatorId", operatorId);
+        body.put("note", note);
+        body.put("timestamp", Instant.now().toString());
+        body.put("type", "HANDOVER_NOTE");
+        String payload;
+        try {
+            payload = JSON.writeValueAsString(body);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Could not serialise handover note", e);
+        }
 
         s3.putObject(
             PutObjectRequest.builder()
