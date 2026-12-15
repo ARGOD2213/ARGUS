@@ -17,7 +17,8 @@ There are **two alert paths** that share one DynamoDB table:
 
 1. **Event pipeline (main path, ADR-001):** edge PC -> SQS FIFO -> AWS Lambda rule engine -> SNS + DynamoDB.
 2. **Spring Boot API:** `POST /api/v1/sensor/ingest` evaluates thresholds itself, adds a local
-   predictive "advisory", stores the reading and sends alerts. It also serves all dashboards
+   predictive "advisory", stores the reading and sends alerts. After an alert is sent it can ask
+   Gemini for a short operator note (section 6.7). It also serves all dashboards
    and the operator workflows (acknowledge, review/approve, handover, timeline).
 
 | Area | Technology | Where |
@@ -31,7 +32,7 @@ There are **two alert paths** that share one DynamoDB table:
 | History | S3 + Athena (`argodreign_analytics.sensor_events_partitioned`) | `service/AthenaAnalyticsService` |
 | Documents | S3 (handover notes, predictive-analysis cache, rules file) | `ShiftHandoverService`, `PredictiveAnalysisCacheService` |
 | Read cache | Caffeine (default) per instance, 5 min TTL; Redis optional for the live feed | `config/CacheConfig`, `SensorEventService` |
-| "AI" | Local in-process models only (no paid or external LLM call) | `PredictiveAnalysisService`, `LocalPredictiveIntelligenceService` |
+| "AI" | Local in-process models for the risk score; optional Gemini note (REST `generateContent`) for alerts, off without `GEMINI_API_KEY` | `PredictiveAnalysisService`, `LocalPredictiveIntelligenceService`, `GeminiAdvisoryClient` |
 | Weather | OpenWeather HTTP API, synthetic fallback when no key | `service/WeatherService` |
 | Ops | Ops Lambda (start/stop the EC2 host from a phone page) | `lambda/ops_control/handler.py` |
 | Tests | JUnit 5, Mockito, AssertJ, Spring MockMvc, Testcontainers (LocalStack), Python `unittest` | `src/test`, `tests/python` |
@@ -66,6 +67,9 @@ flowchart LR
     SVC --> T[ThresholdConfig]
     SVC --> W[AiAdvisoryWrapper.runGuarded]
     W --> P[PredictiveAnalysisService<br/>local model / S3 cache / rules]
+    SVC -->|after the alert is sent| WG[AiAdvisoryWrapper.runGeminiAdvisory]
+    WG --> GC[GeminiAdvisoryClient]
+    GC -->|HTTPS generateContent| GEM[(Gemini API)]
     SVC --> E
     SVC --> SNS
     SVC -->|alert copy| Q
@@ -126,7 +130,8 @@ argus/
 │   ├── model/                       SensorEvent (DynamoDB bean), Alert
 │   ├── repository/SensorEventRepository   DynamoDB access for iot-sensor-events
 │   ├── service/                     business logic (ingest, alerts, ack, advisory, ops, safety)
-│   └── util/AiAdvisoryWrapper       time-boxed, validated advisory runner + labels
+│   │   └── GeminiAdvisoryClient     REST call to Gemini generateContent (RestClient, key from env)
+│   └── util/AiAdvisoryWrapper       time-boxed, validated advisory runner (local model + Gemini note) + labels
 ├── src/main/resources/
 │   ├── application.properties
 │   ├── ml/                          bundled reference profiles for the local models
@@ -166,6 +171,7 @@ Row types in the same table:
 | Alert (Lambda) | `alertId` = `machine:sensor:epochSeconds`, `sensorCategory` = `RuleEngine` | `handler._persist_alert` |
 | Acknowledgement state | `ackStatus`, `acknowledgedBy`, `acknowledgedAt` on the alert row | `AlertAcknowledgementService.acknowledge` (conditional update) |
 | Acknowledgement audit | `recordType` = `ALERT_ACKNOWLEDGEMENT`, `alertId` = `ack#<id>`, `timestamp` = ack time, `ttl` 90 days | `AlertAcknowledgementService` |
+| Gemini operator note | `geminiAdvisory`, `geminiAdvisoryStatus` (AVAILABLE/UNAVAILABLE/SKIPPED), `geminiAdvisoryReason` on the alert row | `SensorEventService.fireAlert` (saved by the second save) |
 | Advisory review state | `aiReviewStatus` DRAFT/REVIEWED/APPROVED/REJECTED, `aiReviewedBy`, `aiReviewNote` | `AdvisoryWorkflowService` (conditional put) |
 | Edge heartbeat | `sensorType` = `EDGE_HEARTBEAT`, `alertId` = `edge_heartbeat#...` | `edge/agent/health_beacon.py` |
 
@@ -247,7 +253,8 @@ DynamoDB `iot-sensor-events`; alerts via `SnsAlertService.publishAlert()` and `S
 8. WARNING/CRITICAL -> `fireAlert()`: build the `Alert` (threshold shown = the limit actually crossed),
    `SnsAlertService.publishAlert()` and `SqsService.enqueueAlert()` (both return `SNS_FAILED`/`SQS_FAILED`
    instead of throwing), `AdvisoryWorkflowService.initializeDraftEvidence()` (review status DRAFT),
-   second `save()` with the alert ids (best-effort: logged, not thrown), `cacheAlert()`.
+   then `addGeminiAdvisory()` (the Gemini operator note, section 6.7 - only now, after the alert is out),
+   second `save()` with the alert ids and the note (best-effort: logged, not thrown), `cacheAlert()`.
 
 Interview angles:
 * *Duplicates / idempotency:* no idempotency key; each call is a new row (new timestamp) and each
@@ -257,6 +264,9 @@ Interview angles:
   would make the client retry and send a second alert.
 * *Model down / slow:* the alert still goes out; the bounded pool (2-4 threads, queue 64) rejects
   extra work as `OVERLOADED` instead of piling up threads.
+* *Gemini down / slow / no key:* the alert was already published before Gemini is called; the note
+  is just marked `UNAVAILABLE` (reason `DISABLED`, `TIMEOUT`, `ERROR: ...`, `INVALID_OUTPUT: ...`,
+  `OVERLOADED`). It can add up to the Gemini budget (3 s) to the response time of an alerting request.
 * *Transactions:* none. DynamoDB, SNS and SQS are separate systems; ordering plus best-effort
   markers replace a distributed transaction.
 * *Caching:* all reading-based caches are cleared after each ingest.
@@ -480,12 +490,13 @@ does the same with `blockedGroups`. The cost: one stuck message blocks its machi
 | S3 rules file | Last good rule pack is kept; fails only if none was ever loaded | n/a |
 | Redis | n/a | In-memory fallback for live feed and latest alerts (per instance) |
 | Weather API | n/a | Synthetic weather, `SYNTHETIC_FALLBACK` |
-| Gemini / any model | **No Gemini or other LLM is called anywhere in this code.** Field names like `geminiRiskScore` and strings like `gemini-1.5-pro` in `AdvisoryWorkflowService.resolveModelVersion` are leftovers. | The advisory comes from local in-process models; if they throw, hang or return garbage, `AiAdvisoryWrapper` marks it `UNAVAILABLE` and the alert is unchanged. |
+| Local model | n/a | If it throws, hangs or returns garbage, `AiAdvisoryWrapper.runGuarded` marks the advisory `UNAVAILABLE`; the alert is unchanged. |
+| Gemini API | n/a (the Lambda never calls Gemini) | Called only after the alert is published. Any failure marks the Gemini note `UNAVAILABLE` (section 6.7); the alert is unchanged. |
 
 **The advisory wrapper (`util/AiAdvisoryWrapper`).** `runGuarded(event, model, budget, executor)`:
 1. copies the event, so the model cannot change `status`, `value` or thresholds;
 2. submits the model call to a bounded pool (`OVERLOADED` if full) and waits at most the budget
-   (`TIMEOUT`, task cancelled);
+   (`TIMEOUT`; the worker thread is not interrupted, but it writes only to the copy);
 3. `validate()` checks the result (risk score 0-100, known confidence level, non-blank summary,
    precision 0-100, finite model score) -> otherwise `INVALID_OUTPUT`;
 4. copies only advisory fields back and returns `AVAILABLE`; it never throws.
@@ -493,6 +504,9 @@ does the same with `blockedGroups`. The cost: one stuck message blocks its machi
 `fromEvent()` always adds the labels "AI ADVISORY | Not a control action | Rule engine has final
 authority" (ADR-003). Inside the model, `PredictiveAnalysisService.analyze()` falls back from the
 local model to the S3 cache (`LOCAL_CACHE`) to simple rules (`RULE_BASED`).
+
+`runGeminiAdvisory()` uses the same steps for the Gemini note (section 6.7); both share one private
+helper, `callWithTimeBudget()`, so the timeout, error and pool-full handling is written once.
 
 ### 6.2 Two rule sets: Spring and Lambda thresholds differ
 
@@ -538,21 +552,102 @@ HTTP Basic (send it only over HTTPS), stateless, CSRF off because no cookies, `{
 password from the environment, and a startup check against a blank or default password. The ops
 Lambda compares its password in constant time. Swagger UI sits behind the same login.
 
+### 6.7 Gemini operator advisory (live LLM call, optional)
+
+**What it does.** For WARNING/CRITICAL readings on the Spring path, after the alert has been sent to
+SNS and SQS, ARGUS asks Google Gemini for a short (max 3 sentences) note telling the operator what to
+check first. The note is stored on the alert row and returned in `aiAdvisory.geminiAdvisory`. It never
+changes the severity, the alert or the local risk score.
+
+**Where the code is.**
+
+| Piece | Class / method | Job |
+|---|---|---|
+| HTTP client | `service/GeminiAdvisoryClient.generateAdvisory()` | `POST {base-url}/v1beta/models/{model}:generateContent` with header `x-goog-api-key`, reads `candidates[0].content.parts[*].text` |
+| Prompt | `GeminiAdvisoryClient.buildPrompt()` | Alert facts only: device, location, sensor, reading + unit, severity, both thresholds, local risk score and summary, weather note. Missing facts are left out. Tells the model the alert is already final. |
+| Guard | `util/AiAdvisoryWrapper.runGeminiAdvisory()` | No key -> `DISABLED` without any request; otherwise copy of the event, bounded pool, time budget, `validateGeminiText()` |
+| Caller | `SensorEventService.fireAlert()` -> `addGeminiAdvisory()` | Runs after `publishAlert()` / `enqueueAlert()`, before the second `save()` |
+| Output | `AiAdvisoryWrapper.fromEvent()` | Adds `geminiAdvisory`, `geminiAdvisoryStatus`, `geminiAdvisoryReason` (`NOT_REQUESTED` for NORMAL readings and older rows) |
+
+**Flow (one CRITICAL reading).**
+1. `ThresholdConfig.evaluate()` -> CRITICAL (final). Local advisory runs, reading is saved.
+2. `fireAlert()` publishes to SNS and SQS. **The alert is out at this point.**
+3. `addGeminiAdvisory()`: if `skipAiAnalysis=true` -> note `SKIPPED`, no call.
+4. `runGeminiAdvisory()`: if `GeminiAdvisoryClient.isEnabled()` is false (no key) -> `UNAVAILABLE` / `DISABLED`.
+5. Otherwise the call runs on the advisory pool with a copy of the event; the wrapper waits at most
+   `ai.gemini.timeout-ms` (3 s).
+6. Text that is blank or longer than 1000 characters -> `INVALID_OUTPUT`. Good text -> `AVAILABLE`.
+7. Second `save()` stores the alert ids and the note on the same row (no extra DynamoDB write).
+
+**Configuration** (`application.properties`). The key is read only from the environment and is
+never committed; `.env.example` has an empty `GEMINI_API_KEY=` line.
+
+| Property | Env variable | Default |
+|---|---|---|
+| `ai.gemini.api-key` | `GEMINI_API_KEY` | empty -> disabled |
+| `ai.gemini.model` | `GEMINI_MODEL` | `gemini-2.5-flash` |
+| `ai.gemini.base-url` | `GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` |
+| `ai.gemini.timeout-ms` | `GEMINI_TIMEOUT_MS` | `3000` (HTTP connect + read timeout, and the wrapper budget) |
+
+**Failure handling.**
+
+| What goes wrong | What the code does | Stored reason |
+|---|---|---|
+| No API key | No request is sent | `DISABLED` |
+| HTTP 429 (quota) | `RestClient` throws `HttpClientErrorException.TooManyRequests` | `ERROR: TooManyRequests` |
+| HTTP 500 | `HttpServerErrorException.InternalServerError` | `ERROR: InternalServerError` |
+| Socket read timeout | `ResourceAccessException` | `ERROR: ResourceAccessException` |
+| Answer slower than the budget | Wrapper stops waiting | `TIMEOUT` |
+| Malformed JSON | Body conversion fails, `RestClientException` | `ERROR: ...` |
+| JSON without text / text too long | Validation | `INVALID_OUTPUT: empty advisory` / `advisory too long` |
+| Pool and queue full | `RejectedExecutionException` | `OVERLOADED` |
+
+Why the HTTP read timeout as well as the wrapper budget? The wrapper only stops *waiting*; it cannot
+stop a blocked HTTP read. The read timeout is what frees the pool thread, so a hanging Gemini cannot
+slowly fill the pool.
+
+**Interview angles.**
+* *Why after the alert, not before?* An LLM call is slow and can fail; the alert must not wait for it.
+  The cost: the HTTP response of an alerting ingest can take up to ~3 s longer.
+* *Why not retry on 429/500?* The note is optional and time-boxed; a retry would only delay the
+  response. The local advisory is still there.
+* *Duplicates:* a client retry of the same reading creates a new row, a new alert and a new Gemini call
+  (no idempotency key on ingest, section 8).
+* *Security:* the key goes in a header, not the URL, so it does not appear in access logs; it is never logged.
+* *Cost control:* only WARNING/CRITICAL readings call Gemini, never NORMAL ones, and
+  `maxOutputTokens` is 200.
+
+**Tests that prove it.** `GeminiAdvisoryClientTest` binds the `RestClient` to Spring's
+`MockRestServiceServer`, so **the real Gemini API is never called in tests**: success (request
+URL, key header and prompt facts checked), 429, 500, socket timeout, slow answer past the budget,
+malformed JSON, empty and overlong text, missing key (no request sent), full pool, and the rendered
+`aiAdvisory` block. `SensorEventServiceTest` proves the order (SNS and SQS before Gemini), that a
+Gemini failure or missing key leaves the alert unchanged, that `skipAiAnalysis` skips it, and that
+NORMAL readings never call it.
+
+**Limits.** The live call has only been tested against this in-process stub, not against the real
+Gemini service, so response shapes or error codes Google adds later are untested. The note is
+plain text, not checked for content quality. The old `geminiRiskScore`, `claudeRiskScore`,
+`gpt4RiskScore` and `llmConsensus` fields and the `gemini-1.5-pro` string in
+`AdvisoryWorkflowService.resolveModelVersion` are leftovers kept for stored records; the live
+Gemini call does not fill them.
+
 ---
 
 ## 7. Run and test
 
 ```bash
-cp .env.example .env            # dashboard user/password, AWS settings, optional WEATHER_API_KEY
+cp .env.example .env            # dashboard user/password, AWS settings, optional WEATHER_API_KEY / GEMINI_API_KEY
 mvn -q -DskipTests package
 java -jar target/iot-alert-engine-2.0.0.jar      # http://localhost:8080
 ```
 
-Tests need no AWS account or keys (AWS clients and models are mocks or stand-ins). One test class
+Tests need no AWS account or keys (AWS clients and models are mocks or stand-ins; the Gemini
+client talks to `MockRestServiceServer`, never the real API). One test class
 uses LocalStack in Docker and is skipped when Docker is not available.
 
 ```bash
-mvn -B verify                                                     # 115 Java tests + JaCoCo report
+mvn -B verify                                                     # 134 Java tests + JaCoCo report
 python3 -I -m unittest discover -s tests/python -t tests/python   # 74 Python tests
 ```
 
@@ -560,7 +655,8 @@ python3 -I -m unittest discover -s tests/python -t tests/python   # 74 Python te
 |---|---|
 | `ThresholdConfigTest` | Warning/critical boundaries, low-is-bad and binary sensors, unknown sensors |
 | `AiAdvisoryWrapperTest` | Model error / timeout / invalid output / full pool -> `UNAVAILABLE`; the advisory cannot change the verdict |
-| `SensorEventServiceTest` | Alert still sent when the model fails; SNS/SQS failure does not fail ingest; a failed second save does not fail ingest; stats ignore ack rows; a CRITICAL alert shows the critical limit |
+| `SensorEventServiceTest` | Alert still sent when the model fails; SNS/SQS failure does not fail ingest; a failed second save does not fail ingest; stats ignore ack rows; a CRITICAL alert shows the critical limit; Gemini is called only after SNS/SQS, only for alerts, and its failure or missing key leaves the alert unchanged |
+| `GeminiAdvisoryClientTest` | Gemini REST call against `MockRestServiceServer` (no real API): success, 429, 500, socket timeout, slow answer -> `TIMEOUT`, malformed JSON, empty/overlong text, missing key -> `DISABLED` with no request, full pool -> `OVERLOADED` |
 | `SnsAlertServiceTest` | SNS skipped/failed markers, never throws |
 | `SqsServiceTest` | Poison vs retry, FIFO group halt, duplicate delivery, own alert copies ignored, group/dedup ids on send |
 | `AlertAcknowledgementServiceTest` | Alert found on a later scan page, conditional update + audit row, second ack writes nothing, lost race returns the winner, unknown alert -> not found |
@@ -584,8 +680,11 @@ CI (`.github/workflows/ci.yml`) runs both suites on every push and pull request.
 
 ## 8. Not implemented / known limits
 
-* **No Gemini or other LLM integration.** All "AI" is local, in-process scoring. Gemini names in
-  fields and version strings are historical.
+* **Gemini is optional and only stub-tested.** The live `generateContent` call is tested only against
+  `MockRestServiceServer`, not the real service. Without `GEMINI_API_KEY` it is off. Only the Spring
+  path calls it (the Lambda does not), there is no retry, and the risk score still comes from the
+  local model. `geminiRiskScore`, `claudeRiskScore`, `gpt4RiskScore` and `llmConsensus` are old
+  stored fields, not filled by the live call.
 * **Spring and Lambda thresholds differ** (section 6.2).
 * **The Spring poller and the Lambda share one queue in the deploy config.** `start-server.yml` sets
   `AWS_SQS_QUEUE_URL` to `iot-events.fifo`, the queue that triggers the Lambda. While the API runs,

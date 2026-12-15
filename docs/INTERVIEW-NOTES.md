@@ -22,20 +22,46 @@ No. Example: NH3 (`GAS_LEAK`) is CRITICAL above 25 ppm in `rules.json` but only 
 The edge local rules use `rules.json`, so edge and Lambda agree. The fix is one shared rule pack.
 
 **Q: Is there a Gemini / LLM call?**
-No. All "AI" is local in-process scoring. `geminiRiskScore`, `llmConsensus` and the
-`gemini-1.5-pro` version strings are leftovers kept for stored records. A real model client would
-plug in behind `AiAdvisoryWrapper` without touching alerting.
+Yes, one, and it is optional. For WARNING/CRITICAL readings on the Spring path,
+`GeminiAdvisoryClient` calls the Gemini `generateContent` REST API (Spring `RestClient`, key in the
+`x-goog-api-key` header from `GEMINI_API_KEY`) and asks for a 3-sentence operator note. It runs
+through `AiAdvisoryWrapper.runGeminiAdvisory()` **after** the alert is published to SNS/SQS. With
+no key the client reports `DISABLED` and nothing is sent. The risk score still comes from the
+local model. Honest limit: the live call is tested only against Spring's `MockRestServiceServer`
+stub (`GeminiAdvisoryClientTest`), never against the real Gemini service.
+`geminiRiskScore`, `claudeRiskScore`, `llmConsensus` and the `gemini-1.5-pro` version strings are
+older stored fields; the live call does not fill them.
+
+**Q: Why call Gemini after the alert and not before?**
+An LLM call can take seconds or fail. The alert must never wait for it, so SNS and SQS go first
+and the note is added to the row in the second save. Cost: an alerting ingest response can be up
+to the 3 s Gemini budget slower. `SensorEventServiceTest` checks the order with `InOrder`.
+
+**Q: What if Gemini returns 429 or 500, hangs, or sends broken JSON?**
+`RestClient` throws; the wrapper turns it into note status `UNAVAILABLE` with reason
+`ERROR: TooManyRequests`, `ERROR: InternalServerError`, `ERROR: ResourceAccessException` (socket
+timeout), `TIMEOUT` (past the budget) or `ERROR: ...` (bad JSON). Blank or over-1000-character
+text is `INVALID_OUTPUT`; a full pool is `OVERLOADED`. No retry: the note is optional. The alert
+and its severity are never touched.
+
+**Q: Why both an HTTP read timeout and the wrapper budget?**
+The wrapper only stops waiting; it cannot stop a blocked socket read. The read timeout
+(`ai.gemini.timeout-ms`, 3 s) frees the pool thread, so a hanging Gemini cannot fill the pool.
+
+**Q: How do you keep the API key safe?**
+Only from the environment (`ai.gemini.api-key=${GEMINI_API_KEY:}`), empty in `.env.example`,
+sent as a header (not in the URL, so not in access logs), never logged.
 
 ## Advisory wrapper
 
 **Q: What happens if the model throws, hangs, returns garbage or is overloaded?**
 `AiAdvisoryWrapper.runGuarded()` marks the advisory `UNAVAILABLE` with reason `ERROR`, `TIMEOUT`
-(2 s budget, task cancelled), `INVALID_OUTPUT` (risk not 0-100, unknown confidence, blank summary,
+(2 s budget; the wrapper stops waiting), `INVALID_OUTPUT` (risk not 0-100, unknown confidence, blank summary,
 non-finite numbers) or `OVERLOADED` (pool of 2-4 threads, queue 64, `AbortPolicy`). The alert is
 still sent with the rule severity.
 
 **Q: Why run the model on a copy of the event?**
-A timed-out task keeps running until it notices the interrupt. With the real event it could
+A timed-out task keeps running (cancelling a `CompletableFuture` does not interrupt its thread). With the real event it could
 overwrite fields after we already published. With a copy (`toBuilder().build()`), a late answer
 goes nowhere, and only advisory fields are ever copied back, never `status`, `value` or thresholds.
 
