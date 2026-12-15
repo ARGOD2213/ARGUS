@@ -10,6 +10,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.data.redis.RedisConnectionFailureException;
@@ -22,6 +23,7 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
@@ -38,6 +40,7 @@ class SensorEventServiceTest {
     @Mock WeatherCorrelationService weatherCorrelationService;
     @Mock PredictiveAnalysisService predictiveAnalysisService;
     @Mock AdvisoryWorkflowService advisoryWorkflowService;
+    @Mock GeminiAdvisoryClient geminiAdvisoryClient;
     @Mock RedisTemplate<Object, Object> redisTemplate;
 
     private SensorEventService service;
@@ -45,8 +48,10 @@ class SensorEventServiceTest {
     @BeforeEach
     void setUp() {
         service = new SensorEventService(repository, new ThresholdConfig(), snsAlertService, sqsService,
-                weatherCorrelationService, predictiveAnalysisService, advisoryWorkflowService, redisTemplate);
+                weatherCorrelationService, predictiveAnalysisService, advisoryWorkflowService, geminiAdvisoryClient,
+                redisTemplate);
         ReflectionTestUtils.setField(service, "advisoryTimeoutMs", 200L);
+        ReflectionTestUtils.setField(service, "geminiTimeoutMs", 200L);
         // Redis is unreachable in every test: the in-memory fallback must keep ingest working.
         lenient().when(redisTemplate.opsForList()).thenThrow(new RedisConnectionFailureException("redis down"));
         lenient().when(redisTemplate.opsForHash()).thenThrow(new RedisConnectionFailureException("redis down"));
@@ -159,8 +164,9 @@ class SensorEventServiceTest {
 
         SensorEvent event = service.ingestEvent(req);
 
-        verifyNoInteractions(predictiveAnalysisService, weatherCorrelationService);
+        verifyNoInteractions(predictiveAnalysisService, weatherCorrelationService, geminiAdvisoryClient);
         assertThat(event.getAdvisoryStatus()).isEqualTo("SKIPPED");
+        assertThat(event.getGeminiAdvisoryStatus()).isEqualTo("SKIPPED");
         assertThat(event.getAlertId()).isNotBlank();
     }
 
@@ -241,5 +247,59 @@ class SensorEventServiceTest {
 
         assertThat(event.getAlertId()).isNotBlank();
         verify(snsAlertService, times(1)).publishAlert(any());
+    }
+    // ── Gemini operator note ────────────────────────────────────────────────
+
+    @Test
+    void geminiNoteIsRequestedOnlyAfterTheAlertIsPublishedAndIsSaved() {
+        when(geminiAdvisoryClient.isEnabled()).thenReturn(true);
+        when(geminiAdvisoryClient.generateAdvisory(any())).thenReturn("Check the cooling fan first.");
+
+        SensorEvent event = service.ingestEvent(reading("TEMPERATURE", 55));
+
+        InOrder order = inOrder(snsAlertService, sqsService, geminiAdvisoryClient);
+        order.verify(snsAlertService).publishAlert(any());
+        order.verify(sqsService).enqueueAlert(any());
+        order.verify(geminiAdvisoryClient).generateAdvisory(any());
+        assertThat(event.getGeminiAdvisory()).isEqualTo("Check the cooling fan first.");
+        assertThat(event.getGeminiAdvisoryStatus()).isEqualTo("AVAILABLE");
+        // Saved by the second save of the alert row; no extra write.
+        verify(repository, times(2)).save(event);
+    }
+
+    @Test
+    void geminiFailureLeavesTheAlertAndRuleVerdictUnchanged() {
+        when(geminiAdvisoryClient.isEnabled()).thenReturn(true);
+        when(geminiAdvisoryClient.generateAdvisory(any()))
+                .thenThrow(new org.springframework.web.client.HttpServerErrorException(
+                        org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE));
+
+        SensorEvent event = service.ingestEvent(reading("TEMPERATURE", 55));
+
+        assertThat(event.getStatus()).isEqualTo("CRITICAL");
+        assertThat(event.getAlertId()).isNotBlank();
+        assertThat(event.getGeminiAdvisoryStatus()).isEqualTo("UNAVAILABLE");
+        assertThat(event.getGeminiAdvisoryReason()).startsWith("ERROR: ");
+        verify(snsAlertService).publishAlert(any());
+    }
+
+    @Test
+    void missingGeminiKeyMarksNoteDisabledWithoutCallingIt() {
+        when(geminiAdvisoryClient.isEnabled()).thenReturn(false);
+
+        SensorEvent event = service.ingestEvent(reading("TEMPERATURE", 55));
+
+        assertThat(event.getGeminiAdvisoryStatus()).isEqualTo("UNAVAILABLE");
+        assertThat(event.getGeminiAdvisoryReason()).isEqualTo("DISABLED");
+        verify(geminiAdvisoryClient, never()).generateAdvisory(any());
+        verify(snsAlertService).publishAlert(any());
+    }
+
+    @Test
+    void normalReadingNeverCallsGemini() {
+        SensorEvent event = service.ingestEvent(reading("TEMPERATURE", 20));
+
+        verifyNoInteractions(geminiAdvisoryClient);
+        assertThat(event.getGeminiAdvisoryStatus()).isNull();
     }
 }

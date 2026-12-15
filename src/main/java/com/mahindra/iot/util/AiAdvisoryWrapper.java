@@ -1,6 +1,7 @@
 package com.mahindra.iot.util;
 
 import com.mahindra.iot.model.SensorEvent;
+import com.mahindra.iot.service.GeminiAdvisoryClient;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
@@ -14,11 +15,12 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.Consumer;
+import java.util.function.Supplier;
 
 /**
  * Boundary between the deterministic rule engine and the advisory (model) layer.
  *
- * <p>Two jobs:
+ * <p>Three jobs:
  * <ol>
  *   <li>{@link #runGuarded} runs the advisory step on a <em>copy</em> of the event, with a time
  *   budget, and only copies advisory fields back when the result is valid. The rule verdict
@@ -26,6 +28,8 @@ import java.util.function.Consumer;
  *   that is down, slow or returns garbage cannot suppress or change an alert.</li>
  *   <li>{@link #fromEvent} renders the advisory block shown to operators with the mandatory
  *   "not a control action" labels (ADR-003).</li>
+ *   <li>{@link #runGeminiAdvisory} asks Gemini for a short operator note with the same guards
+ *   (copy, time budget, bounded pool, validation). It runs after the alert is published.</li>
  * </ol>
  */
 public final class AiAdvisoryWrapper {
@@ -39,6 +43,7 @@ public final class AiAdvisoryWrapper {
     public static final String REASON_INVALID_OUTPUT = "INVALID_OUTPUT";
     public static final String REASON_OVERLOADED = "OVERLOADED";
     public static final String REASON_INTERRUPTED = "INTERRUPTED";
+    public static final String REASON_DISABLED = "DISABLED";
 
     private static final String LABEL = "AI ADVISORY";
     private static final String NOTICE = "Not a control action";
@@ -46,6 +51,9 @@ public final class AiAdvisoryWrapper {
     private static final String BANNER = "[AI ADVISORY | Not a control action | Rule engine has final authority]";
     private static final String VALID_FOR = "30 minutes";
     private static final Set<String> CONFIDENCE_LEVELS = Set.of("LOW", "MEDIUM", "HIGH");
+    private static final int MAX_GEMINI_ADVISORY_CHARS = 1000;
+    /** Shown for readings where no Gemini note was asked for (NORMAL readings, older rows). */
+    private static final String STATUS_NOT_REQUESTED = "NOT_REQUESTED";
 
     private AiAdvisoryWrapper() {
     }
@@ -65,30 +73,14 @@ public final class AiAdvisoryWrapper {
         // The model works on a COPY. Even if it sets status=NORMAL or keeps writing after the
         // timeout, the real event (and so the alert decision) is untouched.
         SensorEvent draft = event.toBuilder().build();
-        CompletableFuture<Void> future;
-        try {
-            future = CompletableFuture.runAsync(() -> advisor.accept(draft), executor);
-        } catch (RejectedExecutionException e) {
-            // Thread pool and its queue are full: skip the advisory rather than wait.
-            return markUnavailable(event, REASON_OVERLOADED);
-        }
+        Supplier<SensorEvent> task = () -> {
+            advisor.accept(draft);
+            return draft;
+        };
 
-        try {
-            future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
-        } catch (TimeoutException e) {
-            // Over budget: stop waiting. cancel(true) interrupts the worker thread if it can.
-            future.cancel(true);
-            return markUnavailable(event, REASON_TIMEOUT);
-        } catch (ExecutionException e) {
-            Throwable cause = e.getCause();
-            if (cause == null) {
-                cause = e;
-            }
-            return markUnavailable(event, REASON_ERROR + ": " + cause.getClass().getSimpleName());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            future.cancel(true);
-            return markUnavailable(event, REASON_INTERRUPTED);
+        GuardedResult<SensorEvent> result = callWithTimeBudget(task, timeout, executor);
+        if (result.failureReason() != null) {
+            return markUnavailable(event, result.failureReason());
         }
 
         // Only a result that passes validation is copied back - and only advisory fields.
@@ -101,6 +93,107 @@ public final class AiAdvisoryWrapper {
         event.setAdvisoryStatus(STATUS_AVAILABLE);
         event.setAdvisoryUnavailableReason(null);
         return STATUS_AVAILABLE;
+    }
+
+    /**
+     * Asks Gemini (through {@code client}) for a short operator note, with the same guards as
+     * {@link #runGuarded}: a copy of the event, a time budget, the bounded pool, and validation
+     * of the text. The result goes only into the {@code geminiAdvisory*} fields; nothing else on
+     * the event changes. Never throws.
+     *
+     * <p>Called after the alert has already been published, so even a slow model cannot delay it.
+     *
+     * @return the resulting Gemini advisory status
+     */
+    public static String runGeminiAdvisory(SensorEvent event,
+                                           GeminiAdvisoryClient client,
+                                           Duration timeout,
+                                           Executor executor) {
+        // No API key: do not even try. The rest of the pipeline works exactly as before.
+        if (!client.isEnabled()) {
+            return markGeminiUnavailable(event, REASON_DISABLED);
+        }
+
+        SensorEvent copy = event.toBuilder().build();
+        Supplier<String> task = () -> client.generateAdvisory(copy);
+
+        GuardedResult<String> result = callWithTimeBudget(task, timeout, executor);
+        if (result.failureReason() != null) {
+            return markGeminiUnavailable(event, result.failureReason());
+        }
+
+        Optional<String> problem = validateGeminiText(result.value());
+        if (problem.isPresent()) {
+            return markGeminiUnavailable(event, REASON_INVALID_OUTPUT + ": " + problem.get());
+        }
+
+        event.setGeminiAdvisory(result.value().trim());
+        event.setGeminiAdvisoryStatus(STATUS_AVAILABLE);
+        event.setGeminiAdvisoryReason(null);
+        return STATUS_AVAILABLE;
+    }
+
+    /** Marks the Gemini note as deliberately not requested (e.g. {@code skipAiAnalysis=true}). */
+    public static void markGeminiSkipped(SensorEvent event) {
+        event.setGeminiAdvisory(null);
+        event.setGeminiAdvisoryStatus(STATUS_SKIPPED);
+        event.setGeminiAdvisoryReason(null);
+    }
+
+    /** The Gemini text must be non-blank and short; anything else is treated as garbage. */
+    public static Optional<String> validateGeminiText(String text) {
+        if (text == null || text.isBlank()) {
+            return Optional.of("empty advisory");
+        }
+        if (text.length() > MAX_GEMINI_ADVISORY_CHARS) {
+            return Optional.of("advisory too long: " + text.length() + " chars");
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Runs {@code task} on {@code executor} and waits at most {@code timeout}. Returns either the
+     * value or a failure reason (OVERLOADED, TIMEOUT, ERROR: ..., INTERRUPTED). Never throws.
+     */
+    private static <T> GuardedResult<T> callWithTimeBudget(Supplier<T> task, Duration timeout, Executor executor) {
+        CompletableFuture<T> future;
+        try {
+            future = CompletableFuture.supplyAsync(task, executor);
+        } catch (RejectedExecutionException e) {
+            // Thread pool and its queue are full: skip the advisory rather than wait.
+            return GuardedResult.failed(REASON_OVERLOADED);
+        }
+
+        try {
+            T value = future.get(timeout.toMillis(), TimeUnit.MILLISECONDS);
+            return GuardedResult.success(value);
+        } catch (TimeoutException e) {
+            // Over budget: stop waiting. Note: cancelling a CompletableFuture does not interrupt
+            // the worker thread; the worker works on a copy, so its late writes are harmless.
+            future.cancel(true);
+            return GuardedResult.failed(REASON_TIMEOUT);
+        } catch (ExecutionException e) {
+            Throwable cause = e.getCause();
+            if (cause == null) {
+                cause = e;
+            }
+            return GuardedResult.failed(REASON_ERROR + ": " + cause.getClass().getSimpleName());
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            future.cancel(true);
+            return GuardedResult.failed(REASON_INTERRUPTED);
+        }
+    }
+
+    /** Either a value (failureReason == null) or a failure reason. */
+    private record GuardedResult<T>(T value, String failureReason) {
+        static <T> GuardedResult<T> success(T value) {
+            return new GuardedResult<>(value, null);
+        }
+
+        static <T> GuardedResult<T> failed(String reason) {
+            return new GuardedResult<>(null, reason);
+        }
     }
 
     /** Marks the advisory as deliberately not requested (e.g. {@code skipAiAnalysis=true}). */
@@ -170,6 +263,9 @@ public final class AiAdvisoryWrapper {
         advisory.put("reviewNote", event.getAiReviewNote());
         advisory.put("evidenceId", event.getAiEvidenceId());
         advisory.put("consensus", orDefault(event.getAnalysisSource(), event.getLlmConsensus()));
+        advisory.put("geminiAdvisory", event.getGeminiAdvisory());
+        advisory.put("geminiAdvisoryStatus", orDefault(event.getGeminiAdvisoryStatus(), STATUS_NOT_REQUESTED));
+        advisory.put("geminiAdvisoryReason", event.getGeminiAdvisoryReason());
         return advisory;
     }
 
@@ -185,6 +281,13 @@ public final class AiAdvisoryWrapper {
         event.setAnalysisSource(STATUS_UNAVAILABLE);
         event.setAdvisoryStatus(STATUS_UNAVAILABLE);
         event.setAdvisoryUnavailableReason(reason);
+        return STATUS_UNAVAILABLE;
+    }
+
+    private static String markGeminiUnavailable(SensorEvent event, String reason) {
+        event.setGeminiAdvisory(null);
+        event.setGeminiAdvisoryStatus(STATUS_UNAVAILABLE);
+        event.setGeminiAdvisoryReason(reason);
         return STATUS_UNAVAILABLE;
     }
 

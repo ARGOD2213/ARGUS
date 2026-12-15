@@ -43,11 +43,12 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   3. runAdvisory()       - local predictive model, guarded by AiAdvisoryWrapper (time budget)
  *   4. repository.save()   - DynamoDB, required (failure -> HTTP 500, client retries)
  *   5. cacheLiveEvent()    - Redis list + in-memory copy
- *   6. fireAlert()         - only for WARNING / CRITICAL: SNS + SQS + second save + alert cache
+ *   6. fireAlert()         - only for WARNING / CRITICAL: SNS + SQS, then the Gemini operator
+ *                            note (guarded, after the alert is out), then second save + alert cache
  * </pre>
  *
- * <p>The rule verdict from step 1 is final. The advisory (step 3) only adds text and scores; it
- * can never suppress or change an alert.
+ * <p>The rule verdict from step 1 is final. The advisory (step 3) and the Gemini note (step 6)
+ * only add text and scores; they can never suppress, delay or change an alert.
  */
 @Service
 @RequiredArgsConstructor
@@ -69,6 +70,7 @@ public class SensorEventService {
     private final WeatherCorrelationService weatherCorrelationService;
     private final PredictiveAnalysisService predictiveAnalysisService;
     private final AdvisoryWorkflowService advisoryWorkflowService;
+    private final GeminiAdvisoryClient geminiAdvisoryClient;
     private final RedisTemplate<Object, Object> redisTemplate;
 
     // In-memory copies so the dashboard still shows data when Redis is down (per instance only).
@@ -84,6 +86,9 @@ public class SensorEventService {
 
     @Value("${ai.advisory.timeout-ms:2000}")
     private long advisoryTimeoutMs = 2000;
+
+    @Value("${ai.gemini.timeout-ms:3000}")
+    private long geminiTimeoutMs = 3000;
 
     // ── INGEST ──────────────────────────────────────────────────────────────
 
@@ -123,9 +128,10 @@ public class SensorEventService {
         // Step 5 - live dashboard cache.
         cacheLiveEvent(event);
 
-        // Step 6 - alert.
+        // Step 6 - alert (and, after it is published, the Gemini operator note).
         if (isAlertStatus(status)) {
-            fireAlert(event);
+            boolean wantsAdvisory = !Boolean.TRUE.equals(request.getSkipAiAnalysis());
+            fireAlert(event, wantsAdvisory);
         }
 
         log.info("Ingested: device={}, type={}, value={}, status={}",
@@ -199,7 +205,7 @@ public class SensorEventService {
 
     // ── ALERT ───────────────────────────────────────────────────────────────
 
-    private void fireAlert(SensorEvent event) {
+    private void fireAlert(SensorEvent event, boolean wantsAdvisory) {
         Alert alert = buildAlert(event);
 
         // Both services catch their own errors and return a marker (SNS_FAILED / SQS_FAILED)
@@ -214,6 +220,10 @@ public class SensorEventService {
         event.setSqsMessageId(sqsId);
         advisoryWorkflowService.initializeDraftEvidence(event);
 
+        // The alert is already published above. Only now ask Gemini for an operator note, so a
+        // slow or failing model can never hold back the alert. The note is saved with the save below.
+        addGeminiAdvisory(event, wantsAdvisory);
+
         // Same deviceId + timestamp key as step 4, so this overwrites that row with the alert ids.
         // Best-effort: the reading is already stored and the alert already sent. Throwing here
         // would return 500 and make the client resend -> a second alert for the same reading.
@@ -226,6 +236,26 @@ public class SensorEventService {
         cacheAlert(event.getDeviceId(), alert);
         log.warn("ALERT: alertId={}, device={}, severity={}, riskScore={}",
                 alert.getAlertId(), event.getDeviceId(), event.getStatus(), event.getAiRiskScore());
+    }
+
+    /**
+     * Adds the Gemini operator note through {@link AiAdvisoryWrapper#runGeminiAdvisory}: same
+     * thread pool, its own time budget, validation of the text. Any failure (no key, HTTP 429/500,
+     * timeout, bad JSON, pool full) only marks the note UNAVAILABLE.
+     */
+    private void addGeminiAdvisory(SensorEvent event, boolean wantsAdvisory) {
+        if (!wantsAdvisory) {
+            AiAdvisoryWrapper.markGeminiSkipped(event);
+            return;
+        }
+        Duration timeBudget = Duration.ofMillis(geminiTimeoutMs);
+        String geminiStatus = AiAdvisoryWrapper.runGeminiAdvisory(
+                event, geminiAdvisoryClient, timeBudget, advisoryExecutor);
+
+        if (!AiAdvisoryWrapper.STATUS_AVAILABLE.equals(geminiStatus)) {
+            log.info("Gemini advisory unavailable for alert {} ({})",
+                    event.getAlertId(), event.getGeminiAdvisoryReason());
+        }
     }
 
     private Alert buildAlert(SensorEvent event) {

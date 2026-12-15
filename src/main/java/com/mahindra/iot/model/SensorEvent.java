@@ -82,6 +82,13 @@ public class SensorEvent implements Serializable {
     /** Why the advisory is unavailable (TIMEOUT, ERROR, INVALID_OUTPUT, OVERLOADED, SKIPPED). */
     private String advisoryUnavailableReason;
 
+    /** Short operator note written by Gemini after the alert was raised (null when not available). */
+    private String geminiAdvisory;
+    /** AVAILABLE, UNAVAILABLE or SKIPPED; null for readings where no note was requested. */
+    private String geminiAdvisoryStatus;
+    /** Why the Gemini note is unavailable (DISABLED, TIMEOUT, ERROR: ..., INVALID_OUTPUT: ..., OVERLOADED). */
+    private String geminiAdvisoryReason;
+
     private String snsMessageId;
     private String sqsMessageId;
 
