@@ -146,7 +146,7 @@ successfully sent ids. While offline, local rules (same `rules.json`) write aler
 ## Testing
 
 **Q: How is it tested?**
-`mvn -B verify`: 112 Java tests (Mockito units, MockMvc slices, a context smoke test and one
+`mvn -B verify`: 113 Java tests (Mockito units, MockMvc slices, a context smoke test and one
 LocalStack test for the DynamoDB conditional writes, skipped without Docker).
 `python3 -I -m unittest discover -s tests/python -t tests/python`: 74 tests for the Lambda, edge
 agent and ops Lambda with in-memory AWS stand-ins. CI runs both without secrets.
