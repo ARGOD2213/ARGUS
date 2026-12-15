@@ -1,284 +1,626 @@
-# ARGUS — Event-Driven Industrial IoT Monitoring Platform
+# ARGUS - Event-Driven Industrial IoT Monitoring Platform
 
-Industrial decision-support platform for continuous process facilities. Event-driven alerting, named predictive intelligence models, local machine Q&A, safety workflows, and operator-facing operational dashboards.
+ARGUS watches sensors on industrial machines (compressors, pumps, reformers, NH3 zones),
+raises alerts when readings cross safety limits, and gives operators dashboards to acknowledge,
+review and hand over those alerts. It is a decision-support (advisory) system: it never writes
+back to plant control systems (ADR-002).
 
-## Why This Repo Stands Out
-
-- Full-stack industrial IoT product, not just a model notebook: ingestion, alerting, dashboards, safety logic, handover workflow, PTW, timeline, and compliance views
-- Cost-aware AI architecture: local predictive ensemble for machine intelligence, no paid runtime inference API dependency required for the showcase path
-- Context-rich analytics: weather-aware, maintenance-aware, and trend-aware scoring with operator-facing explanations instead of black-box labels
-- Portfolio-ready UX: multiple dashboards, phone start/stop control path, machine chat, and visibly named models that are easy to discuss in interviews
-
----
-
-## Sprint Status
-
-| Sprint | Status | Key Deliverables |
-|--------|--------|-----------------|
-| Sprint 1 | CLOSED | Data foundation, Lambda rule engine, schema |
-| Sprint 2 | CLOSED | 5 dashboards, predictive analysis pipeline, sensor health |
-| Sprint 3 | CLOSED | Safety backends (WBGT, NH3 TWA, FAID-lite, dispersion) |
-| Sprint 4 | CLOSED | Phone control, ACK/escalation, handover, zone risk, timeline |
-| Sprint 5 | CLOSED | PTW workflow, compliance export, AI feedback loop |
-| Sprint 6 | CLOSED | SIL register, CEMS monitoring, edge layer ADR |
-| Sprint 7 | CLOSED | Edge agent, ring buffer, offline rules, ops.html edge status |
-| Sprint 8 | CLOSED | OPC-UA readiness pack, load-test harness, LOPA workpack, advisory evidence workflow, and mobile start hardening |
+This README is a knowledge-transfer (KT) document. It explains what each part does, how a
+request flows through the code, and the questions an interviewer is likely to ask about it.
+Short Q&A versions live in [`docs/INTERVIEW-NOTES.md`](docs/INTERVIEW-NOTES.md).
 
 ---
 
-## Architecture
+## 1. What it is and the tech used
 
-```
-Phone (S3 ops.html)
-  → API Gateway + Lambda (start/stop EC2)
-    → EC2 t3.micro — Spring Boot 3.2
-        → DynamoDB (alerts, PTW, ACK, votes)
-        → S3 (handover notes, audit artifacts)
-        → Athena (historical sensor data)
-        → Local predictive ensemble (named model stack + machine chat)
-  → Lambda rule engine (always-on, SQS trigger)
-        → SNS iot-alerts (CRITICAL/WARNING notifications)
-```
+There are **two alert paths** that share one DynamoDB table:
 
-Rule engine is AWS Lambda only (ADR-001).  
-Zero write path to OT layer (ADR-002).  
-All advisory output uses AiAdvisoryWrapper semantics and remains non-control guidance.  
-Athena + S3 for history, DynamoDB for events (ADR-004).  
-Sprint 8 adds explicit human approval states plus alert evidence records for AI advisories without changing the read-only OT boundary.
+1. **Event pipeline (main path, ADR-001):** edge PC -> SQS FIFO -> AWS Lambda rule engine -> SNS + DynamoDB.
+2. **Spring Boot API:** `POST /api/v1/sensor/ingest` evaluates thresholds itself, adds a local
+   predictive "advisory", stores the reading and sends alerts. It also serves all dashboards
+   and the operator workflows (acknowledge, review/approve, handover, timeline).
 
-No ECS. No ALB. No NAT Gateway. No MySQL. Redis is optional: the live feed and
-latest-alert cache fall back to bounded in-memory structures when Redis is absent.
+| Area | Technology | Where |
+|---|---|---|
+| API | Java 17, Spring Boot 3.2 (Web, Validation, Security, Cache, Scheduling) | `src/main/java/com/mahindra/iot` |
+| Security | Spring Security, HTTP Basic, stateless, one in-memory user (role `OPERATOR`) | `config/SecurityConfig` |
+| Main store | DynamoDB table `iot-sensor-events` (AWS SDK v2, enhanced + low-level client) | `repository/SensorEventRepository` |
+| Messaging | SQS FIFO `iot-events.fifo` + DLQ `iot-events-dlq.fifo`, SNS topic `iot-alerts` | `service/SqsService`, `service/SnsAlertService` |
+| Rule engine | Python 3 AWS Lambda, rules in S3 (`config/rules.json`), dedup table `argodreign-dedup` | `lambda/rule_engine/handler.py` |
+| Edge | Python agent: MQTT -> SQLite ring buffer -> SQS | `edge/agent` |
+| History | S3 + Athena (`argodreign_analytics.sensor_events_partitioned`) | `service/AthenaAnalyticsService` |
+| Documents | S3 (handover notes, predictive-analysis cache, rules file) | `ShiftHandoverService`, `PredictiveAnalysisCacheService` |
+| Read cache | Caffeine (default) per instance, 5 min TTL; Redis optional for the live feed | `config/CacheConfig`, `SensorEventService` |
+| "AI" | Local in-process models only (no paid or external LLM call) | `PredictiveAnalysisService`, `LocalPredictiveIntelligenceService` |
+| Weather | OpenWeather HTTP API, synthetic fallback when no key | `service/WeatherService` |
+| Ops | Ops Lambda (start/stop the EC2 host from a phone page) | `lambda/ops_control/handler.py` |
+| Tests | JUnit 5, Mockito, AssertJ, Spring MockMvc, Testcontainers (LocalStack), Python `unittest` | `src/test`, `tests/python` |
 
-### Alert pipeline
+MySQL/JPA dependencies are still in `pom.xml`, but `DataSourceAutoConfiguration` and
+`HibernateJpaAutoConfiguration` are excluded in `application.properties`; nothing uses MySQL.
+
+---
+
+## 2. Architecture
 
 ```mermaid
 flowchart LR
     subgraph Edge["Edge PC (edge/agent)"]
-        MQTT[MQTT sensors] --> N[normaliser] --> RB[(SQLite ring buffer)]
-        RB --> F[SQS forwarder]
-        N -. cloud down .-> LR[local rules]
+        MQTT[MQTT sensors] --> N[normaliser.normalise] --> RB[(SQLite ring buffer)]
+        RB --> F[SqsForwarder]
+        N -. cloud down .-> LR[LocalRules -> JSONL log]
+        HB[HealthBeacon]
     end
-    F -->|FIFO, group = machine_id,<br/>content-hash dedup id| Q[[SQS iot-events.fifo]]
-    Q --> L[Lambda rule engine<br/>lambda/rule_engine]
-    L -->|conditional put| D[(DynamoDB dedup table)]
+    F -->|send_message_batch<br/>group = machine_id<br/>dedup id = sha256 of body| Q[[SQS iot-events.fifo]]
+    Q -->|batch of 10,<br/>ReportBatchItemFailures| L[Lambda rule engine]
+    Q -. after maxReceiveCount .-> DLQ[[iot-events-dlq.fifo]]
+    S3R[(S3 config/rules.json)] --> L
+    L -->|conditional put| D[(DynamoDB argodreign-dedup)]
     L --> SNS[[SNS iot-alerts]]
-    L --> E[(DynamoDB iot-sensor-events)]
-    Q -. redrive .-> DLQ[[DLQ]]
+    L -->|alert row| E[(DynamoDB iot-sensor-events)]
+    HB --> SNS
+    HB --> E
 
-    API[POST /api/v1/sensor/ingest] --> S[Spring Boot<br/>SensorEventService]
-    S --> T[ThresholdConfig<br/>rule verdict]
-    S --> W[AiAdvisoryWrapper.runGuarded<br/>time-boxed, validated]
-    W --> P[PredictiveAnalysisService<br/>local ensemble / cache / rules]
-    S --> E
-    S --> SNS
-    E --> DASH[Operator dashboards]
+    UI[Dashboards / curl] -->|HTTP Basic| API[Spring Boot controllers]
+    API --> SVC[SensorEventService<br/>+ other services]
+    SVC --> T[ThresholdConfig]
+    SVC --> W[AiAdvisoryWrapper.runGuarded]
+    W --> P[PredictiveAnalysisService<br/>local model / S3 cache / rules]
+    SVC --> E
+    SVC --> SNS
+    SVC -->|alert copy| Q
+    Q -. "pollQueue every 10 s<br/>(same queue, see section 8)" .-> SVC
+    API --> ATH[(Athena over S3)]
+    API --> S3N[(S3 handover notes)]
 ```
 
-### Ingest request flow (Spring Boot)
+**Edge agent (`edge/agent`).** `main.on_mqtt_message` parses each MQTT message, `normaliser.normalise`
+turns it into one snake_case shape (`machine_id`, `sensor_type`, `sensor_value`, `timestamp`...),
+and `RingBuffer.write` stores it in SQLite (WAL mode, 4 hours kept, unsent rows never purged).
+`SqsForwarder.drain_once` sends up to 10 unsent rows every 5 s with `send_message_batch` and marks
+only the successful ones as replayed. While the cloud is unreachable, `LocalRules.evaluate` checks
+the same `rules.json` locally and writes alerts to a JSONL file. `HealthBeacon` sends a heartbeat to
+SNS and a heartbeat row to DynamoDB every 60 s.
 
-```mermaid
-sequenceDiagram
-    participant C as Client / SQS poller
-    participant S as SensorEventService
-    participant R as ThresholdConfig
-    participant A as AiAdvisoryWrapper
-    participant M as Advisory (model)
-    participant N as SNS + SQS
-    C->>S: SensorIngestRequest
-    S->>R: evaluate(type, value)
-    R-->>S: NORMAL / WARNING / CRITICAL (final)
-    S->>A: runGuarded(copy of event, timeout)
-    A->>M: analyze(copy)
-    alt valid result within budget
-        A-->>S: advisory fields copied, AVAILABLE
-    else error / timeout / garbage / pool full
-        A-->>S: advisory UNAVAILABLE + reason
-    end
-    S->>S: save event (DynamoDB)
-    opt WARNING or CRITICAL
-        S->>N: publish alert (failures logged, never thrown)
-    end
-    S-->>C: event + labelled advisory block
+**SQS FIFO.** One message group per machine (`message_group_id` = `machine_id`, max 128 chars,
+`"default"` if empty), so readings of one machine are processed in order while different machines
+run in parallel. The dedup id is a SHA-256 of the sorted JSON body, so a resend of the same buffered
+reading inside SQS's 5-minute window is dropped. Messages that keep failing go to the DLQ after the
+redrive `maxReceiveCount` (5 in `scripts/bootstrap-aws.sh`).
+
+**Lambda rule engine (`lambda/rule_engine/handler.py`).** `lambda_handler` loads the rule pack
+(cached 5 min, last good copy kept if S3 fails), then for each record: parse -> canonicalise
+(accepts edge snake_case and API camelCase) -> match rules -> pick the highest severity -> skip if
+below `publish_min_severity` (WARNING) -> claim a dedup key in DynamoDB -> publish to SNS -> write an
+alert row into `iot-sensor-events`. It returns `batchItemFailures` so only failed records are retried.
+
+**Spring Boot API.** Controllers are thin; services hold the logic. The main write path is
+`SensorController.ingestEvent -> SensorEventService.ingestEvent`. Everything else reads the same
+DynamoDB table, S3 or Athena, or returns demo data. Dashboards are static HTML in
+`src/main/resources/static` (index, machine, intelligence, safety, plant, compliance, handover,
+timeline, ops).
+
+**SNS `iot-alerts`.** Fan-out to operators (email/SMS subscriptions). Both the Lambda and the Spring
+API publish alerts to it. Escalations and edge heartbeats also go there.
+
+**DynamoDB `iot-sensor-events`.** One table for readings, alerts, acknowledgement audit rows,
+advisory review state and edge heartbeats (section 4).
+
+**S3 + Athena.** Bulk historical data is uploaded to S3 as date-partitioned files and queried with
+Athena for trends and OEE. S3 also holds the rule pack, the predictive-analysis cache and handover notes.
+
+---
+
+## 3. Project tree
+
+```
+argus/
+├── pom.xml                          Spring Boot 3.2, AWS SDK v2, Caffeine, Testcontainers
+├── docker-compose.yml               app + redis (+ unused mysql)
+├── src/main/java/com/mahindra/iot/
+│   ├── IotAlertEngineApplication    @EnableScheduling
+│   ├── config/                      SecurityConfig, CacheConfig, ThresholdConfig, AWS clients
+│   ├── controller/                  12 REST controllers + ApiExceptionHandler (ProblemDetail)
+│   ├── dto/SensorIngestRequest      validated ingest body
+│   ├── enums/SensorType             sensor categories and default units
+│   ├── model/                       SensorEvent (DynamoDB bean), Alert
+│   ├── repository/SensorEventRepository   DynamoDB access for iot-sensor-events
+│   ├── service/                     business logic (ingest, alerts, ack, advisory, ops, safety)
+│   └── util/AiAdvisoryWrapper       time-boxed, validated advisory runner + labels
+├── src/main/resources/
+│   ├── application.properties
+│   ├── ml/                          bundled reference profiles for the local models
+│   └── static/                      dashboards (HTML/JS)
+├── src/test/java/...                JUnit 5 tests (section 7)
+├── lambda/
+│   ├── rule_engine/handler.py       SQS -> rules -> dedup -> SNS + DynamoDB
+│   ├── rule_engine/config/rules.json
+│   ├── ops_control/handler.py       phone start/stop of the EC2 host
+│   └── lambda_function.py           CSV-in-S3 -> SQS simulator
+├── edge/agent/                      main, normaliser, ring_buffer, sqs_forwarder, local_rules, health_beacon
+├── tests/python/                    unittest suites for Lambda + edge + ops Lambda
+├── scripts/                         AWS setup / deploy helpers (bash, PowerShell)
+└── docs/                            ADRs, SIL register, interview notes, runbooks
 ```
 
-### Failure handling
+---
 
-| Failure | Behaviour |
+## 4. Database
+
+### DynamoDB `iot-sensor-events`
+
+| Key | Attribute | Why |
+|---|---|---|
+| Partition key | `deviceId` (S) | All rows of one machine live together, so "history of device X" is one `Query`. |
+| Sort key | `timestamp` (S, ISO-8601 UTC) | ISO strings sort by time, so a time window is a key range (`timestamp >= :from`). |
+
+There are **no secondary indexes**. DynamoDB has no unique constraints beyond the primary key;
+uniqueness and "only once" rules are done with conditional writes (below).
+
+Row types in the same table:
+
+| Row type | How to recognise it | Written by |
+|---|---|---|
+| Reading | no `alertId` | `SensorEventService.ingestEvent` (Spring) |
+| Alert (Spring) | `alertId` = random UUID, `status` WARNING/CRITICAL | `SensorEventService.fireAlert` (same row as the reading, saved a second time) |
+| Alert (Lambda) | `alertId` = `machine:sensor:epochSeconds`, `sensorCategory` = `RuleEngine` | `handler._persist_alert` |
+| Acknowledgement state | `ackStatus`, `acknowledgedBy`, `acknowledgedAt` on the alert row | `AlertAcknowledgementService.acknowledge` (conditional update) |
+| Acknowledgement audit | `recordType` = `ALERT_ACKNOWLEDGEMENT`, `alertId` = `ack#<id>`, `timestamp` = ack time, `ttl` 90 days | `AlertAcknowledgementService` |
+| Advisory review state | `aiReviewStatus` DRAFT/REVIEWED/APPROVED/REJECTED, `aiReviewedBy`, `aiReviewNote` | `AdvisoryWorkflowService` (conditional put) |
+| Edge heartbeat | `sensorType` = `EDGE_HEARTBEAT`, `alertId` = `edge_heartbeat#...` | `edge/agent/health_beacon.py` |
+
+How duplicates and races are handled at the database level:
+
+* **Acknowledge** uses `UpdateItem` with `attribute_not_exists(ackStatus)` on the alert row. Two
+  operators clicking at the same time: DynamoDB applies exactly one; the loser gets
+  `ConditionalCheckFailedException`, reads the row with a consistent read and returns the winner.
+* **Advisory review** uses a conditional `PutItem` (`aiReviewStatus = :expected`, or
+  `attribute_not_exists(aiReviewStatus)` for DRAFT). A stale second reviewer gets HTTP 409 instead
+  of silently overwriting (optimistic locking on the status field).
+* **Lambda dedup** uses a separate table (below) with a conditional put.
+* **Readings** are plain `PutItem` (upsert). The key is `deviceId` + server time, so the Spring
+  ingest has **no idempotency key**: a client retry creates a second row (section 8).
+
+### DynamoDB `argodreign-dedup` (Lambda only)
+
+| Key | TTL attribute | Other attributes |
+|---|---|---|
+| `dedup_key` (S) = `machine#SENSOR#SEVERITY` | `expires_at` (epoch seconds) | `created_at` |
+
+The Lambda claims a key with `attribute_not_exists(dedup_key) OR expires_at < :now`: one alert per
+machine + sensor + severity per window (600 s). The `expires_at < :now` part lets an expired claim be
+reused at once, because DynamoDB TTL deletion can lag by hours.
+
+### S3 and Athena
+
+* `config/rules.json` - Lambda rule pack.
+* `predictive-analysis-cache/...` - last advisory per machine (30 min TTL), used when the model fails.
+* `handover/{date}/note_{epoch}_{random}.json` - operator handover notes.
+* Athena table `sensor_events_partitioned` (date partitions) - bulk history for trends and OEE.
+
+---
+
+## 5. API walkthrough (every endpoint)
+
+Common rules for all endpoints:
+
+* **Security:** HTTP Basic, stateless (no session; CSRF is off because no cookies are used).
+  Public: `GET /api/v1/health` and `GET /api/platform/status`. Everything else needs the one
+  configured user (`ARGUS_DASHBOARD_USER` / `ARGUS_DASHBOARD_PASS`, role `OPERATOR`).
+  No credentials or a wrong password -> **401**. There is only one role, so no endpoint returns **403**.
+  The app refuses to start with a blank password, or with `changeme` outside `demo`/`local`.
+* **Errors:** `ApiExceptionHandler` returns RFC 7807 `ProblemDetail`: 400 for bean validation and
+  malformed JSON, 404 for an unknown advisory, 409 for a forbidden review step or a lost review race.
+* **Caching:** `@Cacheable` results live 5 minutes in Caffeine **per instance**. Every ingest clears
+  the reading-dependent caches (`@CacheEvict(allEntries = true)` on `ingestEvent`).
+
+### 5.1 SensorController (`/api/v1`)
+
+#### POST /api/v1/sensor/ingest
+Role: OPERATOR. Request:
+```json
+{ "deviceId": "COMP-01", "sensorType": "VIBRATION", "value": 12.5, "unit": "mm/s",
+  "location": "COMPRESSOR", "skipAiAnalysis": false, "skipWeatherCorrelation": true }
+```
+Response 201:
+```json
+{ "message": "Event ingested successfully", "deviceId": "COMP-01", "timestamp": "2026-12-15T06:00:00.123Z",
+  "sensorType": "VIBRATION", "value": 12.5, "status": "CRITICAL", "alertFired": true,
+  "aiRiskScore": 82, "alertPrecisionScore": 91, "alertActionability": "HIGH",
+  "primaryFailureMode": "...", "weatherNote": "N/A", "analysisSource": "LOCAL_ML_PUBLIC_SAMPLE_BLEND",
+  "aiAdvisory": { "label": "AI ADVISORY", "notice": "Not a control action", "...": "..." } }
+```
+Flow: `SensorController.ingestEvent()` -> `SensorEventService.ingestEvent()` ->
+`ThresholdConfig.evaluate()`, `AiAdvisoryWrapper.runGuarded()`, `SensorEventRepository.save()` ->
+DynamoDB `iot-sensor-events`; alerts via `SnsAlertService.publishAlert()` and `SqsService.enqueueAlert()`.
+
+1. `@Valid` checks `deviceId`, `sensorType` (not blank) and `value` (not null) -> 400 ProblemDetail if missing.
+2. `ThresholdConfig.evaluate(type, value)` gives the **final** verdict NORMAL/WARNING/CRITICAL
+   (high-is-bad, low-is-bad and binary sensors; unknown sensor types effectively never alert).
+3. `buildEvent()` fills unit, category, location, facility and both thresholds; timestamp = server time.
+4. `WeatherCorrelationService.enrich()` adds weather context unless `skipWeatherCorrelation`.
+5. `runAdvisory()` -> `AiAdvisoryWrapper.runGuarded(event, PredictiveAnalysisService::analyze, 2 s, pool)`.
+   The model works on a **copy**; only validated advisory fields are copied back. Failure ->
+   advisory `UNAVAILABLE` with reason `ERROR`/`TIMEOUT`/`INVALID_OUTPUT`/`OVERLOADED`; the verdict is unchanged.
+6. `repository.save(event)` - required. If DynamoDB throws, the request fails with 500 **before** any alert is sent.
+7. `cacheLiveEvent()` - in-memory list (50) and, if Redis is there, `LPUSH` + `LTRIM`.
+8. WARNING/CRITICAL -> `fireAlert()`: build the `Alert` (threshold shown = the limit actually crossed),
+   `SnsAlertService.publishAlert()` and `SqsService.enqueueAlert()` (both return `SNS_FAILED`/`SQS_FAILED`
+   instead of throwing), `AdvisoryWorkflowService.initializeDraftEvidence()` (review status DRAFT),
+   second `save()` with the alert ids (best-effort: logged, not thrown), `cacheAlert()`.
+
+Interview angles:
+* *Duplicates / idempotency:* no idempotency key; each call is a new row (new timestamp) and each
+  breaching reading sends a new alert (no cooldown on the Spring path). Fix: client `eventId` + conditional put.
+* *Why save before alerting?* So we never alert about a reading we failed to store; a client retry
+  after a 500 is safe. *Why is the second save best-effort?* The alert is already sent; a 500 there
+  would make the client retry and send a second alert.
+* *Model down / slow:* the alert still goes out; the bounded pool (2-4 threads, queue 64) rejects
+  extra work as `OVERLOADED` instead of piling up threads.
+* *Transactions:* none. DynamoDB, SNS and SQS are separate systems; ordering plus best-effort
+  markers replace a distributed transaction.
+* *Caching:* all reading-based caches are cleared after each ingest.
+
+#### GET /api/v1/dashboard/live
+Last 50 readings, newest first. Flow: `SensorController.getLiveDashboard()` ->
+`SensorEventService.getLiveDashboard()` (`@Cacheable("live-dashboard")`) -> Redis list
+`live:events`, or the in-memory copy if Redis is down. *Angle:* the in-memory copy is per instance.
+
+#### GET /api/v1/dashboard/overview
+Counts by status, average risk, top 5 sensor types, latest 10 events, advisory approval counts.
+Flow: `DashboardService.getOverview()` -> `SensorEventService.getLiveDashboard()` +
+`getAlertHistory()` + `AdvisoryWorkflowService.getApprovalSummary()` (full table scan via
+`SensorEventRepository.findAll()`, not cached). *Angle:* fine at demo volume; at scale use a counter
+table or an index.
+
+#### GET /api/v1/alerts/history
+Latest alert per device. Flow: `SensorEventService.getAlertHistory()` (`@Cacheable("alert-history")`)
+-> Redis hash `alerts:latest`, or the in-memory map.
+
+#### GET /api/v1/device/{deviceId}/history
+All rows of one device, oldest first. Flow: `SensorEventService.getDeviceHistory()` ->
+`SensorEventRepository.findByDeviceId()` -> DynamoDB `Query` on `deviceId` (empty list if DynamoDB
+fails). *Angle:* no paging or limit on the API yet.
+
+#### GET /api/v1/device/{deviceId}/stats
+```json
+{ "deviceId": "COMP-01", "totalEvents": 120, "warnings": 9, "criticals": 3,
+  "averageValue": 5.2, "latestEvent": "2026-12-15T06:00:00Z" }
+```
+Flow: `SensorEventService.getDeviceStats()` (`@Cacheable("device-stats", key = deviceId)`) ->
+`findByDeviceId()`. Only reading rows count (acknowledgement audit rows and rows without a value are
+skipped); `latestEvent` is the newest timestamp.
+
+#### GET /api/v1/device/{deviceId}/prediction?forecastSteps=6
+Short trend forecast and estimated time to the critical limit. Flow:
+`PredictiveMaintenanceService.predict()` -> `findByDeviceId()` + `ThresholdConfig`. In-process maths only.
+
+#### GET /api/v1/health
+Public. `{"status":"UP","service":"ARGODREIGN IoT Alert Engine","version":"2.0.0"}`. Checks no dependencies.
+
+#### GET /api/v1/weather/current?lat=17.385&lon=78.4867
+Temperature, humidity, wind, WBGT and work/rest band. Flow: `WeatherService.getWeather()`
+(`@Cacheable("weather")`) -> OpenWeather; without an API key or on error -> synthetic values with
+`"source":"SYNTHETIC_FALLBACK"`.
+
+### 5.2 AlertWorkflowController (`/api/v1/alerts`)
+
+#### POST /api/v1/alerts/{alertId}/acknowledge
+Request `{"operatorId":"op-7","note":"on my way"}`. Response 200:
+```json
+{ "alertId": "a1b2", "status": "ACKNOWLEDGED", "acknowledgedBy": "op-7",
+  "acknowledgedAt": "2026-12-15T06:01:00Z", "note": "on my way" }
+```
+Flow: `AlertWorkflowController.acknowledge()` -> `AlertAcknowledgementService.acknowledge()` ->
+DynamoDB `Scan` (paged), `UpdateItem`, `GetItem`, `PutItem` on `iot-sensor-events`.
+
+1. `findAlertEvent()` scans for the alert row and follows `LastEvaluatedKey` across pages
+   (DynamoDB applies `Limit` before the filter, so one page can miss it). Not found -> 404.
+2. The row already has `ackStatus` -> return the existing acknowledgement (idempotent, nothing written).
+3. Conditional `UpdateItem`: `SET ackStatus, acknowledgedBy, acknowledgedAt, operatorNote`
+   only if `attribute_not_exists(ackStatus)`.
+4. Lost the race (`ConditionalCheckFailedException`) -> consistent `GetItem`, return the winner.
+5. The winner writes one audit row (`recordType = ALERT_ACKNOWLEDGEMENT`, 90-day TTL).
+
+Angles: *idempotency* (a retry returns the same result), *concurrency* (atomic condition inside
+DynamoDB, proven by `AlertAcknowledgementDynamoDbTest` with 8 threads), *transactions* (alert update
+and audit row are two writes; if the audit write fails, the acknowledgement still stands),
+*scale* (finding the row is a scan; a GSI on `alertId` would make it one read).
+
+#### GET /api/v1/alerts/unacknowledged
+CRITICAL alert rows without `ackStatus` (and without a legacy audit row). Flow:
+`AlertAcknowledgementService.getUnacknowledged()` -> paged filtered `Scan`.
+
+#### POST /api/v1/alerts/{alertId}/escalate
+Request `{"machineId":"COMP-01","sensorType":"VIBRATION","value":"12.5"}`. Response
+`{"alertId":"...","action":"ESCALATED","message":"Escalation notification sent via SNS"}`.
+Flow: `AlertAcknowledgementService.escalate()` -> `SnsClient.publish()`. Angles: it does not check
+that the alert exists or is still unacknowledged, every call sends another SNS message (not
+idempotent), and an SNS error returns 500.
+
+#### GET /api/v1/alerts/{alertId}/ack-status
+`{"alertId":"...","acknowledged":true}`. Flow: `AlertAcknowledgementService.isAcknowledged()` ->
+`ackStatus` on the alert row, else a legacy audit row (paged scans).
+
+#### POST /api/v1/alerts/{alertId}/review | /approve | /reject
+Request `{"reviewer":"shift-lead","note":"checked on site"}`. Response 200:
+```json
+{ "alertId": "a1b2", "reviewStatus": "REVIEWED", "reviewedBy": "shift-lead",
+  "reviewedAt": "2026-12-15T06:02:00Z", "reviewNote": "checked on site", "evidenceId": "evidence-..." }
+```
+State machine: `DRAFT -> REVIEWED -> APPROVED`; `reject` is allowed from DRAFT or REVIEWED.
+Flow: `AlertWorkflowController.review()` -> `AdvisoryWorkflowService.review()` ->
+`SensorEventRepository.findByAlertId()` (scan) -> `requireCurrentState()` -> `persistDecision()` ->
+`SensorEventRepository.saveIfReviewStatus()` (conditional `PutItem`).
+Unknown alert -> 404; step not allowed (e.g. approve a DRAFT) -> 409; another reviewer changed the
+status between our read and our write -> 409 "changed by another reviewer". Angle: optimistic
+concurrency on the status field, the same idea as a JPA `@Version` column.
+
+#### GET /api/v1/alerts/{alertId}/evidence and GET /api/v1/alerts/evidence
+Evidence record of one advisory (input tags, rule/model version, review state) or the newest 25.
+Flow: `AdvisoryWorkflowService.getEvidence()` / `getRecentEvidence()` -> `findByAlertId()` / `findAll()`.
+
+### 5.3 OperationsController (`/api`)
+
+| Endpoint | Role | Flow | Notes |
+|---|---|---|---|
+| `GET /api/platform/status` | public | `PlatformStatusService.getPlatformStatus()` (`@Cacheable("platform-status")`) -> `findAll()` + `getDlqStatus()` + Athena config | Rule-engine mode, DLQ depth, counts. Public so the phone page can poll it. |
+| `GET /api/admin/dlq-status` | OPERATOR | `PlatformStatusService.getDlqStatus()` (`@Cacheable("dlq-status")`) -> SQS `GetQueueAttributes` | Visible / in-flight DLQ messages. |
+| `GET /api/machines` | OPERATOR | `MachineOpsService.getMachines()` (`@Cacheable("machines-list")`) -> `findAll()` | Latest status per machine. |
+| `GET /api/machines/{id}/alerts?limit=10` | OPERATOR | `MachineOpsService.getMachineAlerts()` -> `findByDeviceId()` | Newest alerts of one machine. |
+| `GET /api/machines/{id}/trend?hours=24` | OPERATOR | `MachineOpsService.getMachineTrend()` -> `AthenaAnalyticsService.queryMachineTrend()`, fallback `findByDeviceId()` | Athena first (history), DynamoDB if Athena is off, empty or failing. |
+| `GET /api/kpi/oee/{machineId}?hours=24` | OPERATOR | `MachineOpsService.getMachineOee()` -> `AthenaAnalyticsService.queryMachineOee()`, fallback DynamoDB | OEE estimate. |
+
+Angles: Athena queries take seconds and cost per byte scanned, so results are cached and the API
+falls back to DynamoDB; DLQ depth is the main "is the pipeline healthy" signal.
+
+### 5.4 MachineIntelligenceController (`/api/v1/intelligence`)
+
+| Endpoint | Flow | Returns |
+|---|---|---|
+| `GET /{machineId}/summary` | `LocalPredictiveIntelligenceService.analyzeMachine()` -> `findByDeviceId()` | Named local model scores (similarity, trajectory breach, maintenance debt...). |
+| `GET /{machineId}/deep-dive` | `AdvancedMachineIntelligenceService.deepDive()` | Drift, cascade stress, recovery stability, alert precision. |
+| `POST /chat` `{"machineId":"COMP-01","question":"why is it hot?"}` | `AdvancedMachineIntelligenceService.answerQuestion()` | Answer built from the local scores with templates (no LLM). |
+| `GET /fleet-watchlist` | `AdvancedMachineIntelligenceService.fleetWatchlist()` -> `findAll()` | Machines ranked by risk. |
+| `GET /sources` | inline in the controller | Model list and the note "No paid inference API calls". |
+
+### 5.5 SafetyController (`/api/v1/safety`)
+
+| Endpoint | Flow | Data |
+|---|---|---|
+| `GET /nh3-zones` | `WeatherService.getWeather()` + `getNh3DispersionDirection()` | Hard-coded zone ppm values + live or synthetic wind direction. |
+| `GET /fatigue` | `FatigueAssessmentService.assess()` + `WorkerExposureService` | Five demo workers with fatigue score and NH3 exposure. |
+| `GET /ptw` | inline | Static permit-to-work table. |
+| `GET /fatigue-score?shiftHours=&consecutiveDays=&currentHour=&hoursSinceLastSleep=` | `FatigueAssessmentService.assess()` | FAID-lite score; a missing parameter -> 400. |
+
+### 5.6 ComplianceController
+
+| Endpoint | Data source |
 |---|---|
-| Model throws, hangs past `ai.advisory.timeout-ms` (2 s), returns out-of-range / blank output, or advisory pool is saturated | Alert is still raised from the threshold verdict; advisory marked `UNAVAILABLE` with a reason (`ERROR`, `TIMEOUT`, `INVALID_OUTPUT`, `OVERLOADED`). The advisory runs on a copy, so it can never change `status`, `value` or thresholds. |
-| SNS / SQS publish fails (Spring) | Logged; message id recorded as `SNS_FAILED` / `SQS_FAILED`; ingest does not fail. |
-| Redis down | In-memory fallback (last 50 events, latest alert per device). |
-| SQS message malformed | Dropped as poison (Spring poller and Lambda). |
-| Ingest / SNS fails for a queued message | Spring poller leaves it undeleted; Lambda returns it in `batchItemFailures`. It is retried, then redriven to the DLQ. |
-| FIFO message fails | Later messages of the same message group in that batch are not processed and are retried with it, preserving per-machine order. |
-| Redelivered / duplicate message | Lambda: DynamoDB conditional-put dedup per `machine#sensor#severity` window (claim released if SNS publish fails). Spring poller: recently ingested message ids are skipped. |
-| Rules file in S3 unreadable | Lambda keeps the last good rulepack; fails only if none was ever loaded. |
-| Cloud unreachable at the edge | Events stay in the SQLite ring buffer and are replayed in insertion order; local rules raise alerts to a JSONL log. Re-sends reuse the same dedup id. |
+| `GET /api/v1/compliance/ocs-score`, `/summary`, `/sprint8-readiness`, `/inspections`, `/environment` | Static demo values. |
+| `POST /api/compliance/form7` | `AdvisoryWorkflowService.getApprovalSummary()` (status DRAFT while advisories still need review). |
+| `GET /api/compliance/monthly-report` | Static CSV (`text/plain`). |
+| `GET /api/v1/compliance/report?month=current` (old path `/report` still works) | Demo KPIs + live advisory approval counts. |
+| `GET /api/v1/compliance/sil-status` (old path `/sil-status` still works) | Static SIL register summary. |
 
-More detail and trade-offs: [`docs/INTERVIEW-NOTES.md`](docs/INTERVIEW-NOTES.md).
+### 5.7 Other controllers
 
----
+| Endpoint | Flow | Notes |
+|---|---|---|
+| `GET /api/v1/cems/current` | `CemsService.getCurrentReadings()` | Synthetic stack-emission readings vs CPCB limits. `@CrossOrigin("*")`. |
+| `GET /api/v1/sensor/health/{machineId}` | `SensorHealthMonitor.getMachineHealth()` -> `findByDeviceId()` | GOOD / SUSPECT (e.g. flatline) / BAD per sensor; synthetic snapshot when there is no data. |
+| `GET /api/v1/handover/summary?shiftHours=8` | `ShiftHandoverService.generateSummary()` -> paged filtered `Scan` | Alert counts for the shift; acknowledged = `ackStatus` on the row, else legacy lookup. `shiftHours` outside 1-24 -> 8. |
+| `POST /api/v1/handover/note` `{"operatorId":"OP-01","note":"..."}` | `ShiftHandoverService.saveNote()` -> S3 `PutObject` | Blank note -> 400. Stored as escaped JSON; random key suffix so two notes in the same second never overwrite each other. |
+| `GET /api/v1/handover/notes?date=YYYY-MM-DD` | `ShiftHandoverService.getNotes()` -> S3 list + get | First 1,000 keys of that day. |
+| `GET /api/v1/timeline?machineId=COMP-01&hours=24` | `TimelineService.buildTimeline()` -> paged DynamoDB `Query` (`deviceId = :mid AND timestamp >= :from`) | Alerts, advisory notes and acknowledgements in time order. Blank `machineId` -> 400; `hours` outside 1-72 -> 24. |
+| `GET /api/v1/zones/risk` | `ZoneRiskScoringService.scorePlant()` | Hard-coded zone inputs. |
+| `GET /api/v1/zones/risk/{zone}?wbgt=&nh3Ppm=&activeCritical=&activeWarning=` | `ZoneRiskScoringService.scoreZone()` | Scores the given inputs. |
 
-## Predictive Intelligence Stack
+### 5.8 Background jobs (no HTTP endpoint)
 
-The machine intelligence path now exposes a named ensemble instead of a single generic score:
-
-- `ARGUS Atlas Similarity`: nearest-neighbor failure signature matching against bundled public-dataset-inspired profiles
-- `ARGUS Trajectory Breach`: threshold-ratio and slope acceleration model for near-term breach risk
-- `ARGUS Operating Envelope`: volatility and ambient-stress model for operating-point instability
-- `ARGUS Maintenance Debt`: maintenance-history and sensor-quality penalty model
-- `ARGUS Failure Mode Consensus`: agreement model showing which failure family the ensemble is converging on
-
-These models power the machine chat, predictive summary cards, driver breakdowns, and the local advisory path used for portfolio demos without paid runtime inference.
-
-Additional depth now exposed in the intelligence console:
-
-- `ARGUS Sensor Drift Sentinel`: machine-baseline deviation scoring for subtle drift detection
-- `ARGUS Cascade Stress Graph`: cross-sensor corroboration for multi-signal machine stress
-- `ARGUS Recovery Stability`: oscillation tracking after excursions instead of assuming clean recovery
-- `ARGUS Alert Precision Engine`: operator-facing alert trust and actionability scoring
+* `SqsService.pollQueue()` - every 10 s, long-polls `aws.sqs.queue.url` (up to 10 messages) and
+  ingests camelCase telemetry (e.g. from `lambda/lambda_function.py`) through
+  `SensorEventService.ingestEvent()`. See 6.1 and section 8.
+* `SensorSimulatorService.simulate()` - every 30 s, only when `simulator.enabled=true`.
 
 ---
 
-## Dashboards (9 live)
+## 6. Cross-cutting topics
 
-| URL | Purpose |
-|-----|---------|
-| /index.html | Overview — KPI cards, alert feed, platform status |
-| /machine.html | Machine grid, trend chart, OEE, ACK, AI advisory |
-| /intelligence.html | Predictive ensemble console, model cards, and machine chat |
-| /safety.html | WBGT, NH3 zones, fatigue score, zone risk, PTW status |
-| /plant.html | Cascade indicator, zone risk cards, weather bar |
-| /compliance.html | OCS score, SIL status, CEMS, audit report |
-| /handover.html | Shift summary, AI note, operator notes history |
-| /timeline.html | Chronological event log per machine |
-| /ptw.html | Permit-to-Work issue form and live permit board |
+### 6.1 Event pipeline end to end (edge -> SQS FIFO -> Lambda -> SNS / DynamoDB / S3 / Athena)
+
+1. A sensor publishes MQTT -> `on_mqtt_message` -> `normalise` -> `RingBuffer.write` (stored durably first).
+2. `SqsForwarder.drain_once` reads unsent rows in insertion order and calls `send_message_batch`
+   with `MessageGroupId = machine_id` and `MessageDeduplicationId = sha256(body)`.
+3. SQS invokes the Lambda with up to 10 records (`ReportBatchItemFailures` enabled by
+   `scripts/setup-rule-engine-trigger.ps1`).
+4. `lambda_handler` loads rules, processes records in order and returns `{"batchItemFailures": [...]}`.
+5. A matching alert -> dedup claim -> `SNS.publish` -> `_persist_alert` writes the alert row into
+   `iot-sensor-events`, where dashboards, acknowledge and review see it.
+6. History: bulk sensor data is loaded into S3 separately (`scripts/upload-industrial-dump.ps1`,
+   `scripts/setup-athena-partitioned.ps1`) and read by `AthenaAnalyticsService`. The Lambda does not
+   store normal readings.
+
+**FIFO ordering and message group ids.** Order is guaranteed only inside one message group. Group =
+machine, so one machine's readings stay in order and machines do not block each other. When a
+record fails, the Lambda also returns every later record **of the same group** in that batch as
+failed, without processing it (`failed_groups`), so the retry keeps the original order. SQS also
+does not deliver more messages of a group while one of its messages is in flight. The Spring poller
+does the same with `blockedGroups`. The cost: one stuck message blocks its machine until it reaches the DLQ.
+
+**Duplicate messages and dedup.** Three layers:
+1. Edge: the same buffered reading gives the same SHA-256 dedup id, so SQS drops resends within
+   5 minutes. After 5 minutes (long outage, replay) a duplicate can reach the Lambda.
+2. Lambda: SQS is at-least-once even for FIFO (e.g. after a Lambda timeout), so `_dedup_pass` claims
+   `machine#SENSOR#SEVERITY` in DynamoDB with a conditional put. The put is atomic, so two concurrent
+   invocations cannot both publish. It also suppresses alert storms (one alert per 10 min per key).
+3. Spring poller: remembers the last 10,000 message ids it ingested (per instance) and only deletes
+   redeliveries. Messages with an `alertId` (its own alert copies) are ignored, never re-ingested.
+
+**Retries, poison messages, partial batch failure.**
+* Poison (body is not JSON / not an object): counted, logged and **dropped** (not returned),
+  because a retry can never succeed and it would block the group.
+* Transient error (SNS, dedup table, any other exception): the record id goes into
+  `batchItemFailures`; SQS redelivers only those after the visibility timeout; after
+  `maxReceiveCount` the message moves to the DLQ. `PlatformStatusService` reports DLQ depth and
+  `scripts/setup-dlq-alarm.ps1` creates a CloudWatch alarm on it.
+* If SNS fails after the dedup claim, `_dedup_release` deletes the claim so the retry is not
+  suppressed by its own failed attempt.
+* If SNS worked but the DynamoDB alert write failed, the record is **not** retried (operators were
+  already notified; a retry would only be deduplicated). It is counted in `persist_failures`.
+
+**What happens when a dependency is down.**
+
+| Down | Lambda path | Spring path |
+|---|---|---|
+| DynamoDB (main table) | Alert already sent via SNS; row missing, counted in `persist_failures` | Ingest returns 500 before any alert; the client should retry. Reads return empty lists or 500. |
+| DynamoDB (dedup table) | Exception -> record retried -> DLQ if it lasts. No alerts while it is down. | n/a |
+| SNS | Dedup claim released, record retried, later DLQ | Logged, `snsMessageId = SNS_FAILED`, ingest still 201 |
+| SQS | Edge keeps readings in SQLite, uses local rules, replays later in order | `enqueueAlert` returns `SQS_FAILED`; poller logs and tries again next tick |
+| S3 rules file | Last good rule pack is kept; fails only if none was ever loaded | n/a |
+| Redis | n/a | In-memory fallback for live feed and latest alerts (per instance) |
+| Weather API | n/a | Synthetic weather, `SYNTHETIC_FALLBACK` |
+| Gemini / any model | **No Gemini or other LLM is called anywhere in this code.** Field names like `geminiRiskScore` and strings like `gemini-1.5-pro` in `AdvisoryWorkflowService.resolveModelVersion` are leftovers. | The advisory comes from local in-process models; if they throw, hang or return garbage, `AiAdvisoryWrapper` marks it `UNAVAILABLE` and the alert is unchanged. |
+
+**The advisory wrapper (`util/AiAdvisoryWrapper`).** `runGuarded(event, model, budget, executor)`:
+1. copies the event, so the model cannot change `status`, `value` or thresholds;
+2. submits the model call to a bounded pool (`OVERLOADED` if full) and waits at most the budget
+   (`TIMEOUT`, task cancelled);
+3. `validate()` checks the result (risk score 0-100, known confidence level, non-blank summary,
+   precision 0-100, finite model score) -> otherwise `INVALID_OUTPUT`;
+4. copies only advisory fields back and returns `AVAILABLE`; it never throws.
+
+`fromEvent()` always adds the labels "AI ADVISORY | Not a control action | Rule engine has final
+authority" (ADR-003). Inside the model, `PredictiveAnalysisService.analyze()` falls back from the
+local model to the S3 cache (`LOCAL_CACHE`) to simple rules (`RULE_BASED`).
+
+### 6.2 Two rule sets: Spring and Lambda thresholds differ
+
+The Spring API uses `ThresholdConfig` (`>=` limits, by sensor type only). The Lambda uses
+`rules.json` (`GT`/`LT`, optionally per machine class). They were written separately and **do not
+agree**:
+
+| Sensor | Spring `ThresholdConfig` (warning / critical) | Lambda `rules.json` |
+|---|---|---|
+| VIBRATION | 4.5 / 10.0 | Compressor > 7.1 CRITICAL; Pump > 4.5 WARNING |
+| GAS_LEAK (NH3 ppm) | 500 / 1000 | > 25 CRITICAL |
+| BEARING_TEMPERATURE | 70 / 90 | > 72 WARNING |
+| TEMPERATURE | 35 / 50 | Reformer > 900, Reactor > 195 CRITICAL; Environmental > 38 WARNING |
+| OIL_PRESSURE (low is bad) | 1.5 / 0.5 | Compressor < 5 CRITICAL |
+| POWER_FACTOR (low is bad) | 0.85 / 0.70 | < 0.85 WARNING |
+
+So the same reading can be CRITICAL on one path and NORMAL on the other (e.g. NH3 = 100 ppm).
+The edge local rules read the Lambda's `rules.json`, so edge and Lambda agree. Fix: load one rule
+pack (`rules.json`) in both places.
+
+### 6.3 Concurrency and locking
+
+* No locks on the request path; correctness comes from DynamoDB conditional writes
+  (acknowledge, review, Lambda dedup).
+* `SqsService.RecentMessageIds` is synchronized; the in-memory caches are concurrent collections.
+* Advisory work runs on a bounded `ThreadPoolExecutor`, so a slow model cannot use up request threads.
+
+### 6.4 Validation and errors
+
+Bean validation on `SensorIngestRequest`; workflow endpoints take `Map<String,String>` bodies with
+defaults (`operatorId` -> `UNKNOWN`). ProblemDetail for 400/404/409; anything unexpected is a 500.
+
+### 6.5 Caching
+
+Caffeine, 5 minutes, max 2,000 entries per cache, per instance (`CacheConfig`). Ingest clears
+`live-dashboard`, `device-stats`, `alert-history`, `machines-list`, `machine-alerts`,
+`machine-trends`, `kpi-oee`, `platform-status` and `dlq-status`. With two instances, the other
+instance can serve data up to 5 minutes old.
+
+### 6.6 Security summary
+
+HTTP Basic (send it only over HTTPS), stateless, CSRF off because no cookies, `{noop}` in-memory
+password from the environment, and a startup check against a blank or default password. The ops
+Lambda compares its password in constant time. Swagger UI sits behind the same login.
 
 ---
 
-## Phone Start (Zero Friction)
-
-1. Open bookmarked S3 ops URL on phone
-2. Tap Start ARGUS
-3. Wait for GitHub Action success and health check completion
-4. Tap Open Dashboard
-5. Enter username + password once per session
-
-Default login is `argus` / `changeme` unless you configured
-`ARGUS_DASHBOARD_USER` and `ARGUS_DASHBOARD_PASS` in GitHub Actions secrets.
-
-One-time setup: `bash scripts/deploy-ops-control.sh <elastic-ip>`
-
----
-
-## Key API Endpoints
-
-```
-GET  /api/v1/health
-GET  /api/platform/status
-GET  /api/v1/dashboard/overview
-GET  /api/machines
-GET  /api/machines/{id}/alerts
-GET  /api/machines/{id}/trend
-GET  /api/v1/intelligence/{machineId}/summary
-GET  /api/v1/intelligence/{machineId}/deep-dive
-GET  /api/v1/intelligence/fleet-watchlist
-POST /api/v1/intelligence/chat
-POST /api/v1/alerts/{id}/acknowledge
-POST /api/v1/alerts/{id}/review
-POST /api/v1/alerts/{id}/approve
-POST /api/v1/alerts/{id}/reject
-GET  /api/v1/alerts/unacknowledged
-GET  /api/v1/alerts/evidence
-GET  /api/v1/alerts/{id}/evidence
-GET  /api/v1/handover/summary
-POST /api/v1/handover/note
-GET  /api/v1/zones/risk
-GET  /api/v1/timeline
-GET  /api/v1/ptw/active
-POST /api/v1/ptw/issue
-PUT  /api/v1/ptw/{id}/status
-GET  /api/v1/compliance/report
-GET  /api/v1/compliance/sil-status
-GET  /api/v1/compliance/sprint8-readiness
-GET  /api/v1/cems/current
-POST /api/v1/ai-feedback/vote
-```
-
----
-
-## Safety Standards Referenced
-
-IEC 61511:2016 — SIL assessment register in docs/sil/  
-IEC 62443-3-3 — Edge layer cybersecurity (ADR-005)  
-ISO 7933:2004 — WBGT heat stress computation  
-ACGIH TLV-TWA — NH3 exposure limits (25 ppm)  
-EEMUA 191 — Alarm management (max 6/hr/operator)  
-ISA-18.2-2016 — Alarm rationalization  
-OISD-STD-105 — Permit-to-Work system  
-Environment Protection Act 1986 — CEMS monitoring  
-Factories Act 1948 — Worker safety compliance  
-
----
-
-## Local Development
+## 7. Run and test
 
 ```bash
-cp .env.example .env
-# Fill ARGUS_DASHBOARD_USER, ARGUS_DASHBOARD_PASS, AWS credentials,
-# WEATHER_API_KEY
+cp .env.example .env            # dashboard user/password, AWS settings, optional WEATHER_API_KEY
 mvn -q -DskipTests package
-java -jar target/iot-alert-engine-2.0.0.jar
-# Open http://localhost:8080
+java -jar target/iot-alert-engine-2.0.0.jar      # http://localhost:8080
 ```
 
-The app refuses to start with a blank dashboard password, and with the default
-`changeme` unless `PLATFORM_ENVIRONMENT` is `demo` or `local`.
-
-## Testing
-
-No AWS account, credentials or model keys are needed; AWS clients and the
-advisory model are replaced by mocks / in-memory stand-ins.
+Tests need no AWS account or keys (AWS clients and models are mocks or stand-ins). One test class
+uses LocalStack in Docker and is skipped when Docker is not available.
 
 ```bash
-mvn -B verify                                   # Java unit + WebMvc slice tests, JaCoCo report in target/site/jacoco
-python3 -I -m unittest discover -s tests/python -t tests/python   # Lambda rule engine + edge agent
+mvn -B verify                                                     # 110 Java tests + JaCoCo report
+python3 -I -m unittest discover -s tests/python -t tests/python   # 74 Python tests
 ```
 
-| Suite | What it proves |
+| Test class | Claim it proves |
 |---|---|
-| `ThresholdConfigTest` | Warning/critical boundaries, low-is-bad and binary sensors |
-| `AiAdvisoryWrapperTest`, `SensorEventServiceTest` | Model down / slow / garbage / overloaded still raises the alert; advisory labelled unavailable; advisory cannot change the verdict |
-| `OperationalAlertScoringServiceTest`, `PredictiveAnalysisServiceTest` | Precision score bounds and actionability; local model -> cache -> rule-based fallback chain |
-| `SqsServiceTest` | Poison vs retryable messages, FIFO group halt, duplicate delivery, FIFO group / dedup ids on send |
-| `SensorControllerSecurityTest`, `AlertWorkflowControllerTest` | 401 without credentials, ProblemDetail validation errors, review state machine 404/409 |
-| `ApplicationContextSmokeTest` | Whole Spring context boots with mocked AWS clients; health public, API protected |
-| `tests/python/test_rule_engine.py` | Rule matching, dedup window, partial batch failures, FIFO ordering, dedup release on publish failure, stale rulepack fallback |
-| `tests/python/test_edge_*.py` | Ring buffer order/purge/restart, normaliser, offline rules parity with `rules.json`, idempotent re-send, MQTT callback (local rules only while the cloud is unreachable), health beacon partial failures and its heartbeat contract with the ops Lambda |
-| `tests/python/test_ops_control.py` | Ops Lambda auth (constant-time, empty/invalid passwords rejected), start/stop routing, uptime past 24 h, paginated heartbeat lookup |
+| `ThresholdConfigTest` | Warning/critical boundaries, low-is-bad and binary sensors, unknown sensors |
+| `AiAdvisoryWrapperTest` | Model error / timeout / invalid output / full pool -> `UNAVAILABLE`; the advisory cannot change the verdict |
+| `SensorEventServiceTest` | Alert still sent when the model fails; SNS/SQS failure does not fail ingest; a failed second save does not fail ingest; stats ignore ack rows; a CRITICAL alert shows the critical limit |
+| `SnsAlertServiceTest` | SNS skipped/failed markers, never throws |
+| `SqsServiceTest` | Poison vs retry, FIFO group halt, duplicate delivery, own alert copies ignored, group/dedup ids on send |
+| `AlertAcknowledgementServiceTest` | Alert found on a later scan page, conditional update + audit row, second ack writes nothing, lost race returns the winner, unknown alert -> not found |
+| `AlertAcknowledgementDynamoDbTest` (LocalStack) | 8 concurrent acks -> exactly one winner and one audit row; a review save is rejected when the status already changed |
+| `AdvisoryWorkflowServiceTest` | Review saves only if still DRAFT; lost race -> conflict; illegal step rejected before any write |
+| `AlertWorkflowControllerTest` | Review state machine over HTTP: 200 / 404 / 409, lost race 409, 401 without login |
+| `TimelineServiceTest`, `TimelineControllerTest` | Timeline reads every query page; blank machine id -> 400; hours clamped |
+| `ShiftHandoverServiceTest` | Handover counts every scan page; notes are valid JSON with unique keys |
+| `ComplianceControllerTest` | Report and SIL status served on the dashboard paths and the old paths; 401 without login |
+| `SensorControllerSecurityTest`, `SecurityConfigTest` | 401 rules, public endpoints, validation ProblemDetail, blank/default password refused |
+| `OperationalAlertScoringServiceTest`, `PredictiveAnalysisServiceTest` | Precision score bounds; model -> cache -> rule-based fallback |
+| `ApplicationContextSmokeTest` | The whole Spring context starts with mocked AWS clients |
+| `tests/python/test_rule_engine.py` | Rule matching, dedup window and takeover, partial batch failures, FIFO group skip, dedup release on SNS failure, poison drop, stale rule pack fallback |
+| `tests/python/test_edge_*.py` | Ring buffer order/purge/restart, normaliser, local rules parity with `rules.json`, idempotent resend, partial batch send, MQTT callback, health beacon |
+| `tests/python/test_ops_control.py` | Ops Lambda auth (constant time, empty/invalid rejected), start/stop routing, heartbeat lookup |
 
 CI (`.github/workflows/ci.yml`) runs both suites on every push and pull request.
 
 ---
 
-## Architecture Decisions
+## 8. Not implemented / known limits
 
-| ADR | Decision |
-|-----|---------|
-| ADR-001 | Rule engine = AWS Lambda only |
-| ADR-002 | Zero write path to OT layer |
-| ADR-003 | Generated analysis uses AiAdvisoryWrapper |
-| ADR-004 | Athena+S3 for history, DynamoDB for events |
-| ADR-005 | Edge layer architecture (Sprint 7 implementation) |
-
-Full ADR documents: `docs/adr/`
+* **No Gemini or other LLM integration.** All "AI" is local, in-process scoring. Gemini names in
+  fields and version strings are historical.
+* **Spring and Lambda thresholds differ** (section 6.2).
+* **The Spring poller and the Lambda share one queue in the deploy config.** `start-server.yml` sets
+  `AWS_SQS_QUEUE_URL` to `iot-events.fifo`, the queue that triggers the Lambda. While the API runs,
+  `SqsService.pollQueue` competes with the Lambda for messages: edge (snake_case) messages it receives
+  have no `deviceId`, so it deletes them as poison and the Lambda never sees them. Spring also puts its
+  alert copies on that queue, where the Lambda evaluates them again (a second SNS message is possible).
+  Fix: give the API its own queue (or a flag to switch the poller off) and keep `iot-events.fifo` for the Lambda.
+* **No idempotency key on `POST /sensor/ingest`** and no alert cooldown on the Spring path.
+* **Escalate is not idempotent** and does not check the alert state.
+* **Scans:** finding an alert by id, the unacknowledged list, the approval summary, the machines list
+  and the fleet watchlist scan the table (paged, but cost grows with the table). A GSI on `alertId` /
+  `status` is the fix.
+* **Per-instance state:** Caffeine caches, the in-memory live feed fallback, the poller's message-id memory.
+* **Edge heartbeat rows carry an `alertId`**, so the handover summary and evidence list can count them as alerts.
+* **Demo data:** CEMS, zone risk, PTW table, compliance scores, inspections and fatigue workers are
+  hard-coded or synthetic.
+* **Dashboard calls with no backend:** `safety.html` calls `/api/v1/ptw/active` and `machine.html`
+  calls `/api/v1/ai-feedback/vote`; neither endpoint exists (404). PTW issuing and AI feedback votes
+  are not implemented.
+* **One user, one role:** no per-operator accounts, so `acknowledgedBy` / `reviewer` are whatever the
+  client sends, and there is no 403 case.
+* **No rate limiting**, no paging on the history endpoints.
+* MySQL/JPA dependencies remain in `pom.xml` but are disabled.
 
 ---
 
-## Cost Target
+## Architecture decisions
 
-~$7 total for 6 months at ~1 hour/day usage.  
-EC2 t3.micro start/stop via GitHub Actions.  
-Lambda rule engine: always-on at $0 (free tier).  
-Predictive intelligence demo path: local-only scoring, no paid inference endpoint required.  
-See `docs/SPRINT1_GUARDRAILS.md` for cost controls.
+| ADR | Decision |
+|---|---|
+| ADR-001 | Rule engine = AWS Lambda |
+| ADR-002 | Zero write path to the OT layer |
+| ADR-003 | Model output always carries advisory labels (`AiAdvisoryWrapper`) |
+| ADR-004 | Athena + S3 for history, DynamoDB for events |
+| ADR-005 | Edge layer architecture |
+
+Full documents: `docs/adr/`. Safety standards referenced (IEC 61511, ISO 7933, ACGIH TLV, EEMUA 191,
+ISA-18.2, OISD-STD-105): `docs/SAFETY_STANDARDS_REFERENCE.md`. Phone start/stop and cost guardrails:
+`docs/MOBILE_OPERATIONS_PLAYBOOK.md`, `docs/SPRINT1_GUARDRAILS.md`.

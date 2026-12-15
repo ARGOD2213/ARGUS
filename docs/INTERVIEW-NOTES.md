@@ -1,154 +1,152 @@
 # ARGUS - interview notes
 
-Answers to the "why" and "what if" questions about this codebase, written from what
-the code does today. File references are relative to the repository root.
+Short answers to the "why" and "what if" questions, based on what the code does today.
+The long version, with every endpoint and flow, is in the [README](../README.md).
 
-## 1. What is the core design idea?
+## Design
 
-Deterministic rules decide; the model only advises.
+**Q: What is the core idea?**
+Deterministic rules decide; the model only advises. `ThresholdConfig.evaluate()` (Spring) and
+`lambda/rule_engine/handler.py` with `rules.json` (Lambda) produce NORMAL/WARNING/CRITICAL. The
+advisory (`PredictiveAnalysisService`) only adds a risk score, summary and action, and every
+advisory carries "AI ADVISORY | Not a control action | Rule engine has final authority" (ADR-003).
 
-- **Rule verdict**: `ThresholdConfig.evaluate()` (Spring path) and
-  `lambda/rule_engine/handler.py` with `config/rules.json` (Lambda path) turn a reading
-  into `NORMAL` / `WARNING` / `CRITICAL`. Nothing else can change that verdict.
-- **Advisory**: `PredictiveAnalysisService` adds a risk score, summary, recommended action
-  and confidence. It runs through `AiAdvisoryWrapper.runGuarded()`, which:
-  1. copies the event (`SensorEvent.toBuilder()`), so the advisory works on a draft;
-  2. runs it on a small bounded thread pool with a time budget (`ai.advisory.timeout-ms`, default 2000 ms);
-  3. validates the output (risk 0-100, confidence LOW/MEDIUM/HIGH, non-blank summary, finite numbers);
-  4. copies back **only advisory fields**. `status`, `value` and thresholds are never copied.
-- Every advisory shown to operators carries the ADR-003 banner
-  "AI ADVISORY | Not a control action | Rule engine has final authority" (`AiAdvisoryWrapper.fromEvent`).
+**Q: Why two alert paths?**
+The Lambda (edge -> SQS FIFO -> Lambda) is the authoritative rule engine (ADR-001) and runs even
+when the API host is stopped. The Spring API has its own ingest for dashboards, demos and the
+operator workflows. Both write alerts to the same DynamoDB table and SNS topic.
 
-## 2. What happens if the model is down, slow or returns garbage?
+**Q: Do the two paths use the same thresholds?**
+No. Example: NH3 (`GAS_LEAK`) is CRITICAL above 25 ppm in `rules.json` but only at 1000 in
+`ThresholdConfig`; compressor vibration is CRITICAL above 7.1 in the Lambda but at 10.0 in Spring.
+The edge local rules use `rules.json`, so edge and Lambda agree. The fix is one shared rule pack.
 
-| Case | Mechanism | Result |
-|---|---|---|
-| Throws | `ExecutionException` caught | `advisoryStatus=UNAVAILABLE`, reason `ERROR: <ExceptionType>` |
-| Slow | `future.get(timeout)` -> `TimeoutException`, future cancelled | reason `TIMEOUT`; late writes land on the draft copy, not the event |
-| Garbage | `validate()` | reason `INVALID_OUTPUT: <what was wrong>` |
-| Too many in flight | pool of 2-4 threads, queue 64, `AbortPolicy` | reason `OVERLOADED` instead of queueing behind a slow model |
+**Q: Is there a Gemini / LLM call?**
+No. All "AI" is local in-process scoring. `geminiRiskScore`, `llmConsensus` and the
+`gemini-1.5-pro` version strings are leftovers kept for stored records. A real model client would
+plug in behind `AiAdvisoryWrapper` without touching alerting.
 
-In all four cases the alert is still published to SNS/SQS with the threshold severity.
-Proved by `AiAdvisoryWrapperTest` and `SensorEventServiceTest`
-(e.g. `slowAdvisoryDoesNotDelayTheAlertBeyondTheBudget`, `garbageAdvisoryIsDiscardedAndAlertStillRaised`).
+## Advisory wrapper
 
-Why a copy instead of passing the real event? A timed-out task keeps running until it
-notices the interrupt; if it held the real event it could overwrite fields after we had
-already published. With a copy, a late answer simply goes nowhere.
+**Q: What happens if the model throws, hangs, returns garbage or is overloaded?**
+`AiAdvisoryWrapper.runGuarded()` marks the advisory `UNAVAILABLE` with reason `ERROR`, `TIMEOUT`
+(2 s budget, task cancelled), `INVALID_OUTPUT` (risk not 0-100, unknown confidence, blank summary,
+non-finite numbers) or `OVERLOADED` (pool of 2-4 threads, queue 64, `AbortPolicy`). The alert is
+still sent with the rule severity.
 
-Inside the advisory there is a second fallback chain (`PredictiveAnalysisService`):
-local predictive ensemble -> fresh cached analysis (S3, 30 min TTL) -> rule-based text.
+**Q: Why run the model on a copy of the event?**
+A timed-out task keeps running until it notices the interrupt. With the real event it could
+overwrite fields after we already published. With a copy (`toBuilder().build()`), a late answer
+goes nowhere, and only advisory fields are ever copied back, never `status`, `value` or thresholds.
 
-Note on models: the runtime advisory in this repo is the local predictive ensemble
-(`LocalPredictiveIntelligenceService`). There is no live LLM call in the current code;
-`geminiRiskScore` / `llmConsensus` fields are kept for stored evidence records. Any
-future model client plugs in behind the same wrapper without touching alerting.
+**Q: Fallbacks inside the advisory?**
+Local model -> fresh S3 cache (30 min) -> simple rule-based text (`LOCAL_CACHE`, `RULE_BASED`).
 
-## 3. Delivery guarantees: at-least-once, duplicates, ordering
+## Pipeline: ordering, duplicates, retries
 
-SQS (standard and FIFO) is at-least-once to the consumer: a message is redelivered if
-the consumer does not delete it before the visibility timeout. So every consumer here
-must tolerate duplicates.
+**Q: How is ordering kept?**
+FIFO `MessageGroupId = machine_id`. Order holds inside a group; machines run in parallel. If a
+record fails, the Lambda returns every later record of the same group in that batch as failed
+without processing it, so the retry keeps order. The Spring poller does the same (`blockedGroups`).
+The edge ring buffer replays by row id (insertion order).
 
-**Producers**
+**Q: How are duplicates handled?**
+Edge: dedup id = SHA-256 of the body, so SQS drops resends within 5 minutes. Lambda: conditional
+put on `machine#SENSOR#SEVERITY` in `argodreign-dedup` (`attribute_not_exists OR expires_at < now`,
+600 s window); it is atomic, so two invocations cannot both publish. Spring poller: remembers the
+last 10,000 message ids per instance and ignores its own alert copies (`alertId` present).
 
-- Edge forwarder (`edge/agent/sqs_forwarder.py`): FIFO `MessageGroupId = machine_id`
-  (per-machine order), `MessageDeduplicationId = sha256(canonical event JSON)`. A batch
-  re-sent after an ambiguous failure (timeout after SQS accepted it) is dropped by SQS
-  FIFO dedup (5-minute window). Previously a random UUID was used, which defeated dedup.
-- Ring buffer replays `ORDER BY id` (insertion order); `created_at` has 1-second
-  resolution and could reorder events written in the same second.
-- Spring `SqsService.enqueueEvent`: group = deviceId, dedup id = `deviceId#timestamp`.
-  `enqueueAlert`: single group `ALERTS`, dedup id = alertId.
+**Q: Poison messages and partial batch failure?**
+Malformed bodies are logged and dropped (a retry can never succeed and would block the group).
+Transient failures go into `batchItemFailures` (`ReportBatchItemFailures` is enabled), so only
+those records are redelivered; after `maxReceiveCount` they land in the DLQ, whose depth is shown
+by `/api/admin/dlq-status` and alarmed by CloudWatch.
 
-**Lambda consumer** (`lambda/rule_engine/handler.py`)
+**Q: SNS fails after the dedup claim?**
+The claim is deleted before the error propagates; otherwise the retry would be suppressed by its
+own failed attempt and the alert lost for the window.
 
-- Returns `{"batchItemFailures": [...]}` (needs `ReportBatchItemFailures` on the event
-  source mapping; `scripts/setup-rule-engine-trigger.ps1` sets it). Only records that
-  failed for a transient reason are retried; malformed records are counted and dropped.
-- FIFO order: once a record in group G fails, every later record of G in that batch is
-  returned as failed **without being processed**, so G is retried in its original order.
-  Other groups continue.
-- Duplicate notifications: DynamoDB conditional put on `machine#sensor#severity`
-  (`attribute_not_exists OR expires_at < now`), window 600 s by default. A redelivered
-  record finds the key and is suppressed.
-- If SNS publish fails after the dedup claim, the claim is deleted before the error
-  propagates. Without that, the retry would be suppressed by its own failed attempt and
-  the alert would be lost for the whole window.
-- If persisting the alert fails after a successful publish, the record is **not** retried
-  (operators were notified; a retry would be suppressed or duplicate the page). It is
-  counted in `persist_failures` and logged. Trade-off: notification over bookkeeping.
+**Q: SNS works but writing the alert row fails?**
+Not retried: operators were already notified, and a retry would only be deduplicated. Counted as
+`persist_failures`. Notification wins over bookkeeping.
 
-**Spring poller** (`SqsService.pollQueue`, every 10 s, 10 messages, visibility 30 s)
+**Q: DynamoDB down on the Spring ingest?**
+`repository.save()` throws before any alert, so the client gets 500 and can retry safely. The
+second save (adding alert ids) is best-effort, because the alert is already out and a 500 would
+cause a duplicate alert on retry.
 
-- Malformed -> deleted (poison). Ingest failure -> not deleted, retried, then DLQ.
-- Same FIFO group halt as the Lambda.
-- Recently ingested message ids (bounded set, 10k) are skipped; this covers the
-  "ingested but delete call failed" redelivery on the same instance.
-- Alert records on the queue (`alertId` present) are not re-ingested as telemetry;
-  doing so would raise a fresh alert for the same reading and loop.
+**Q: Any known problem with the queues?**
+Yes. The deploy config points the Spring poller at `iot-events.fifo`, the Lambda's queue. The
+poller then competes with the Lambda, deletes edge (snake_case) messages as poison, and Spring's
+alert copies on that queue can be evaluated again by the Lambda. Fix: separate queue for the API.
 
-## 4. What breaks if you run two Spring instances?
+## Database, concurrency, transactions
 
-- The processed-message-id set and the Redis-less fallbacks are per instance, so a
-  redelivery landing on the other instance would be ingested again. The fix would be a
-  shared idempotency store (DynamoDB conditional put on messageId, like the Lambda dedup).
-- The Lambda path has no such issue: its dedup state lives in DynamoDB.
+**Q: Table design?**
+`iot-sensor-events`: partition key `deviceId`, sort key `timestamp` (ISO string, sorts by time).
+No GSIs. Readings, alerts, ack audit rows, review state and edge heartbeats share the table.
 
-## 5. Scaling
+**Q: Two operators acknowledge the same alert at once?**
+Conditional `UpdateItem` with `attribute_not_exists(ackStatus)`. Exactly one succeeds; the loser
+gets `ConditionalCheckFailedException`, does a consistent read and returns the winner. A retry
+returns the existing result (idempotent). Proven against LocalStack with 8 threads.
 
-- Lambda + FIFO: one in-flight batch per message group, so parallelism equals the number
-  of active machines (group = machine_id). Hot machine -> serialised, which is what we
-  want for ordered evaluation.
-- `enqueueAlert` uses a single group `ALERTS`, which serialises alert records. Fine for
-  alert volumes; for high volume use group = deviceId.
-- The Spring advisory pool is deliberately small; overload degrades the advisory, not alerting.
-- History goes to S3 + Athena (partitioned, ADR-004); DynamoDB holds recent events.
-  `SensorContextEnricher` can call Athena on the hot path, which is exactly why the
-  advisory is time-boxed.
+**Q: Two reviewers approve/reject the same advisory at once?**
+Optimistic locking on `aiReviewStatus`: `saveIfReviewStatus()` writes only if the status is still
+what we read. The loser gets 409 instead of a silent last-write-wins.
 
-## 6. Edge offline behaviour
+**Q: Transactions?**
+None across systems. DynamoDB, SNS and SQS cannot share a transaction, so the code orders steps
+(store first, then notify) and uses best-effort markers (`SNS_FAILED`, `SQS_FAILED`). The ack
+update and its audit row are two writes; `TransactWriteItems` would make them atomic.
 
-- Normaliser rejects payloads without machine id / type / numeric finite value; naive ISO
-  timestamps are treated as UTC.
-- Every event is written to SQLite (WAL) first; the forwarder drains 10 at a time and
-  marks only the successfully sent ids as replayed.
-- While the cloud is unreachable the local rule engine evaluates the same `rules.json` as
-  the Lambda and appends alerts to `edge-alerts.jsonl` (no OT write path, ADR-002).
-- `purge_old` deletes only replayed events older than the window; unreplayed events are
-  kept regardless of age, so a long outage grows the file rather than losing data.
+**Q: Is ingest idempotent?**
+No. The key is `deviceId` + server time and there is no client event id, so a retry creates a
+second row and, if breaching, a second alert. Fix: client `eventId` + conditional put.
 
-## 7. Security
+**Q: Why did some scans miss rows before?**
+DynamoDB applies `Limit` (and the 1 MB page size) before the filter. A `limit(1)` scan with a
+filter usually returned nothing. Scans now follow `LastEvaluatedKey`; the timeline uses a
+partition `Query` instead of a scan.
 
-- HTTP Basic, stateless, one in-memory user (`ROLE_OPERATOR`). All endpoints except
-  `/api/v1/health` and `/api/platform/status` require authentication
-  (`SensorControllerSecurityTest`, `AlertWorkflowControllerTest`).
-- CSRF disabled because there is no cookie session (stateless Basic auth API).
-- Startup guard: blank password refuses to start; the default `changeme` only starts in
-  `demo` / `local` environments.
-- Advisory review is a state machine: `DRAFT -> REVIEWED -> APPROVED`, `DRAFT|REVIEWED -> REJECTED`.
-  Unknown alert -> 404, illegal step -> 409 (ProblemDetail).
-- Gap: no role separation (an operator can approve their own review). A next step would be
-  a `REVIEWER` role and a check that approver != reviewer.
+## Caching and scaling
 
-## 8. Known gaps (honest list)
+**Q: What is cached?**
+Caffeine, 5 minutes, per instance; every ingest clears the reading-based caches. Live feed and
+latest alerts use Redis when present, else an in-memory copy.
 
-- Two rule sources: Spring `ThresholdConfig` (dashboard / demo ingest path) and Lambda
-  `rules.json` (authoritative per ADR-001) use different thresholds, e.g. `GAS_LEAK`.
-  A single rulepack shared by both would remove the drift.
-- In the Spring path the event is saved before the alert is published; if DynamoDB is
-  down the request fails and no alert is sent from that path (the Lambda path is separate).
-- Lambda alert ids are `machine:sensor:epochSecond`; uniqueness relies on the dedup window.
-- Persisted Lambda alerts use `generated_at` as the sort key, so a retried persist would
-  create a second row rather than overwrite.
+**Q: Two Spring instances?**
+Caches, in-memory fallbacks and the poller's message-id memory are per instance, so data can be up
+to 5 minutes stale on the other node and a redelivery there would be ingested again. The Lambda
+path keeps its dedup state in DynamoDB, so it scales out safely.
 
-## 9. How it is tested
+**Q: Scaling limits?**
+Several reads scan the whole table (find alert by id, unacknowledged list, approval summary,
+machines list). A GSI on `alertId` and `status` is the next step. Lambda parallelism equals the
+number of active message groups (machines).
 
-- `mvn -B verify`: unit tests (Mockito, no Spring context) for thresholds, scoring,
-  advisory wrapper, ingest orchestration, SQS/SNS services; WebMvc slice tests for
-  security and the review workflow; one full-context smoke test with mocked AWS clients.
-  JaCoCo report in `target/site/jacoco`.
-- `python3 -I -m unittest discover -s tests/python -t tests/python`: Lambda handler and
-  edge agent and ops control Lambda with in-memory stand-ins for S3, SNS, DynamoDB, SQS,
-  EC2 and SSM (no boto3 needed).
-- CI runs both on every push / PR without secrets.
+## Security
+
+**Q: How is the API secured? 401 vs 403?**
+HTTP Basic, stateless, CSRF off (no cookies), one in-memory user with role `OPERATOR`. Only
+`/api/v1/health` and `/api/platform/status` are public. Missing or wrong credentials -> 401. With
+one role there is no 403 case. Blank password refuses to start; `changeme` only starts in
+`demo`/`local`.
+
+**Q: Gaps?**
+No per-operator accounts (the client sends `operatorId` / `reviewer`), no reviewer != approver
+check, no rate limiting.
+
+## Edge
+
+**Q: What if the cloud is down at the edge?**
+Every reading is written to SQLite first; unsent rows are never purged; the forwarder marks only
+successfully sent ids. While offline, local rules (same `rules.json`) write alerts to a JSONL log.
+
+## Testing
+
+**Q: How is it tested?**
+`mvn -B verify`: 110 Java tests (Mockito units, MockMvc slices, a context smoke test and one
+LocalStack test for the DynamoDB conditional writes, skipped without Docker).
+`python3 -I -m unittest discover -s tests/python -t tests/python`: 74 tests for the Lambda, edge
+agent and ops Lambda with in-memory AWS stand-ins. CI runs both without secrets.
