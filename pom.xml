@@ -20,6 +20,8 @@
     <properties>
         <java.version>17</java.version>
         <aws.sdk.version>2.21.0</aws.sdk.version>
+        <!-- Overrides the version managed by the Spring Boot parent (needed for current Docker APIs). -->
+        <testcontainers.version>1.21.4</testcontainers.version>
     </properties>
 
     <dependencies>
@@ -119,6 +121,17 @@
         <dependency>
             <groupId>org.springframework.security</groupId>
             <artifactId>spring-security-test</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <!-- Real DynamoDB (LocalStack) for the alert acknowledgement concurrency test. Skipped without Docker. -->
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>junit-jupiter</artifactId>
+            <scope>test</scope>
+        </dependency>
+        <dependency>
+            <groupId>org.testcontainers</groupId>
+            <artifactId>localstack</artifactId>
             <scope>test</scope>
         </dependency>
     </dependencies>

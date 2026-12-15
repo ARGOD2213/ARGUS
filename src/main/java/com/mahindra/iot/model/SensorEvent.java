@@ -85,6 +85,15 @@ public class SensorEvent implements Serializable {
     private String snsMessageId;
     private String sqsMessageId;
 
+    // Operational records share this table. recordType is null for sensor readings and
+    // "ALERT_ACKNOWLEDGEMENT" for the audit rows written by AlertAcknowledgementService.
+    private String recordType;
+    // Acknowledgement state on the alert row itself (set atomically by AlertAcknowledgementService).
+    // Kept on the bean so a later save of the same row (e.g. advisory review) does not erase it.
+    private String ackStatus;
+    private String acknowledgedBy;
+    private String acknowledgedAt;
+
     @DynamoDbPartitionKey
     public String getDeviceId() {
         return deviceId;
