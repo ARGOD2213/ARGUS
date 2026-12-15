@@ -28,6 +28,12 @@ def dedup_id(body: dict) -> str:
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def message_group_id(body: dict) -> str:
+    """FIFO group per machine; SQS rejects empty ids and ids longer than 128 characters."""
+    group = str(body.get("machine_id") or "").strip()
+    return group[:128] or "default"
+
+
 class SqsForwarder:
     def __init__(self, ring_buffer):
         self.buffer = ring_buffer
@@ -66,7 +72,7 @@ class SqsForwarder:
                 {
                     "Id": str(buf_id),
                     "MessageBody": json.dumps(body),
-                    "MessageGroupId": body.get("machine_id", "default"),
+                    "MessageGroupId": message_group_id(body),
                     "MessageDeduplicationId": dedup_id(body),
                 }
             )

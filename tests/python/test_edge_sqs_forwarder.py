@@ -40,6 +40,13 @@ class SqsForwarderTests(unittest.TestCase):
         self.assertNotEqual(a, sqs_forwarder.dedup_id({"machine_id": "M", "v": 2, "t": "x"}))
         self.assertLessEqual(len(a), 128)
 
+    def test_message_group_id_is_always_valid_for_fifo(self):
+        self.assertEqual(sqs_forwarder.message_group_id({"machine_id": " COMP-01 "}), "COMP-01")
+        self.assertEqual(sqs_forwarder.message_group_id({"machine_id": None}), "default")
+        self.assertEqual(sqs_forwarder.message_group_id({"machine_id": "   "}), "default")
+        self.assertEqual(sqs_forwarder.message_group_id({}), "default")
+        self.assertEqual(len(sqs_forwarder.message_group_id({"machine_id": "M" * 300})), 128)
+
     def test_resend_after_ambiguous_failure_reuses_dedup_ids(self):
         self.buffer.write({"machine_id": "COMP-01", "sensor_value": 1})
         self.sqs.error = TimeoutError("read timeout")

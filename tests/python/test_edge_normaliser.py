@@ -50,6 +50,7 @@ class NormaliserTests(unittest.TestCase):
 
     def test_rejects_unusable_payloads(self):
         self.assertIsNone(normalise({"type": "temp", "value": 1}))  # no machine id anywhere
+        self.assertIsNone(normalise({"machine_id": "   ", "type": "temp", "value": 1}, mqtt_topic=""))
         self.assertIsNone(normalise({"machine_id": "M", "value": 1}, mqtt_topic=""))  # no type
         self.assertIsNone(normalise({"machine_id": "M", "type": "temp"}))  # no value
         self.assertIsNone(normalise({"machine_id": "M", "type": "temp", "value": "hot"}))

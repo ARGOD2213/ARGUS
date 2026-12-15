@@ -76,6 +76,7 @@ def normalise(raw_payload: dict, mqtt_topic: str = "") -> Optional[dict]:
             "device_id",
             "machineId",
         ) or _extract_machine_from_topic(mqtt_topic)
+        machine_id = str(machine_id).strip() if machine_id is not None else ""
         if not machine_id:
             log.warning("normalise: no machine_id in %s", raw_payload)
             return None
