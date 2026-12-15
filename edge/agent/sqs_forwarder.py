@@ -67,7 +67,9 @@ class SqsForwarder:
         entries = []
         for event in events:
             buf_id = event.get("_buf_id")
-            body = {key: value for key, value in event.items() if key != "_buf_id"}
+            # _buf_id is the local SQLite row id; it is not part of the message body.
+            body = dict(event)
+            body.pop("_buf_id", None)
             entries.append(
                 {
                     "Id": str(buf_id),
@@ -79,7 +81,11 @@ class SqsForwarder:
 
         try:
             response = self.sqs.send_message_batch(QueueUrl=SQS_QUEUE_URL, Entries=entries)
-            successful_ids = [int(item["Id"]) for item in response.get("Successful", [])]
+            # A batch can partly succeed. Only the successful ids are marked as replayed; the
+            # failed ones stay in the ring buffer and are sent again on the next drain.
+            successful_ids = []
+            for item in response.get("Successful", []):
+                successful_ids.append(int(item["Id"]))
             failed = response.get("Failed", [])
             self.cloud_available = True
             self.last_send_ok = not failed

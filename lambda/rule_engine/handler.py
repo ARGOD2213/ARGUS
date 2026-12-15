@@ -1,3 +1,12 @@
+"""
+ARGUS rule engine Lambda.
+
+Trigger: SQS FIFO queue iot-events.fifo (event source mapping with ReportBatchItemFailures).
+For every record:  parse -> canonicalise -> match rules.json -> severity filter ->
+dedup claim (DynamoDB conditional put) -> SNS publish -> DynamoDB alert row.
+
+The rules come from S3 (RULES_BUCKET / RULES_KEY) and are cached for 5 minutes per container.
+"""
 import json
 import logging
 import os
@@ -55,6 +64,7 @@ def _severity_rank(severity: str) -> int:
 
 
 def _load_rules_config(force_refresh: bool = False) -> Dict[str, Any]:
+    """Return rules.json from S3, cached for 5 minutes in this Lambda container."""
     global _RULE_CACHE, _RULE_CACHE_TS
 
     now = int(time.time())
@@ -79,29 +89,39 @@ def _load_rules_config(force_refresh: bool = False) -> Dict[str, Any]:
     return config
 
 
-def _extract_payload(record_or_event: Dict[str, Any]) -> Dict[str, Any]:
-    def _parse_json_dict(text: str) -> Dict[str, Any]:
-        candidates = [text]
-        stripped = text.strip()
-        if stripped.startswith("'") and stripped.endswith("'") and len(stripped) > 1:
-            candidates.append(stripped[1:-1])
-        candidates.append(stripped.replace('\\"', '"'))
-        candidates.append(stripped.replace("'", '"'))
+def _parse_json_dict(text: str) -> Dict[str, Any]:
+    """
+    Parse a record body into a dict, tolerating the shapes we have seen from test tools:
+    plain JSON, JSON wrapped in single quotes, escaped quotes, single-quoted keys, or a JSON
+    string that itself contains JSON. Raises JSONDecodeError if nothing works (poison record).
+    """
+    stripped = text.strip()
+    candidates = [text]
+    if stripped.startswith("'") and stripped.endswith("'") and len(stripped) > 1:
+        candidates.append(stripped[1:-1])
+    candidates.append(stripped.replace('\\"', '"'))
+    candidates.append(stripped.replace("'", '"'))
 
-        for candidate in candidates:
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return parsed
+        if isinstance(parsed, str):
             try:
-                parsed = json.loads(candidate)
-                if isinstance(parsed, str):
-                    nested = json.loads(parsed)
-                    if isinstance(nested, dict):
-                        return nested
-                if isinstance(parsed, dict):
-                    return parsed
+                nested = json.loads(parsed)
             except json.JSONDecodeError:
                 continue
+            if isinstance(nested, dict):
+                return nested
 
-        raise json.JSONDecodeError("Unable to parse record body into JSON object", text, 0)
+    raise json.JSONDecodeError("Unable to parse record body into JSON object", text, 0)
 
+
+def _extract_payload(record_or_event: Dict[str, Any]) -> Dict[str, Any]:
+    """Get the sensor payload out of an SQS record (or a direct test invocation)."""
     if "body" in record_or_event:
         body = record_or_event.get("body", "{}")
         if isinstance(body, str):
@@ -119,10 +139,13 @@ def _extract_payload(record_or_event: Dict[str, Any]) -> Dict[str, Any]:
             payload = json.loads(payload["Message"])
         except json.JSONDecodeError:
             pass
-    return payload if isinstance(payload, dict) else {}
+    if isinstance(payload, dict):
+        return payload
+    return {}
 
 
 def _canonicalize_event(payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Map both payload styles (edge snake_case and API camelCase) to one internal shape."""
     machine_id = payload.get("machine_id") or payload.get("deviceId") or payload.get("machineId") or "UNKNOWN_MACHINE"
     machine_class = payload.get("machine_class") or payload.get("machineClass") or ""
     sensor_type = payload.get("sensor_type") or payload.get("sensorType") or "UNKNOWN_SENSOR"
@@ -183,11 +206,17 @@ def _rule_matches(rule: Dict[str, Any], event: Dict[str, Any]) -> bool:
 
 
 def _pick_highest_severity_rule(matched_rules: List[Dict[str, Any]]) -> Dict[str, Any]:
-    return sorted(
-        matched_rules,
-        key=lambda r: (_severity_rank(str(r.get("severity", "NORMAL"))), _to_float(r.get("threshold")) or 0),
-        reverse=True
-    )[0]
+    """Most severe rule wins; on a tie, the rule with the higher threshold wins."""
+    best_rule = None
+    best_key = None
+    for rule in matched_rules:
+        rank = _severity_rank(str(rule.get("severity", "NORMAL")))
+        threshold = _to_float(rule.get("threshold")) or 0
+        key = (rank, threshold)
+        if best_key is None or key > best_key:
+            best_rule = rule
+            best_key = key
+    return best_rule
 
 
 def _min_publish_severity(config: Dict[str, Any]) -> str:
@@ -210,10 +239,18 @@ def _should_publish(severity: str, min_severity: str) -> bool:
 
 
 def _dedup_key(event: Dict[str, Any], severity: str) -> str:
+    """One alert per machine + sensor + severity per window, e.g. COMP-01#VIBRATION#CRITICAL."""
     return f"{event['machine_id']}#{event['sensor_type']}#{severity}"
 
 
 def _dedup_pass(dedup_key: str, window_seconds: int) -> bool:
+    """
+    Try to claim the dedup key. True = first alert in the window, go ahead and publish.
+
+    The conditional put is atomic in DynamoDB: if two Lambda invocations race on the same key,
+    exactly one put succeeds and the other gets ConditionalCheckFailedException (-> suppressed).
+    "expires_at < :now" lets an expired claim be taken over without waiting for DynamoDB TTL.
+    """
     if not DEDUP_TABLE:
         return True
 
@@ -362,6 +399,8 @@ def _process_record(record: Dict[str, Any], rules: List[Dict[str, Any]], min_sev
     try:
         message_id = _publish_alert(alert)
     except Exception:
+        # SNS failed: give the claim back so the SQS retry of this record is not suppressed
+        # by our own failed attempt, then re-raise so the record is reported as failed.
         _dedup_release(key)
         raise
     summary["alerts_published"] += 1

@@ -76,7 +76,12 @@ class RingBuffer:
                     "WHERE replayed = 0 ORDER BY id ASC LIMIT ?",
                     (limit,),
                 ).fetchall()
-            return [{"_buf_id": row["id"], **json.loads(row["event_json"])} for row in rows]
+            events = []
+            for row in rows:
+                event = json.loads(row["event_json"])
+                event["_buf_id"] = row["id"]
+                events.append(event)
+            return events
         except (sqlite3.Error, json.JSONDecodeError) as exc:
             log.error("RingBuffer.get_unreplayed failed: %s", exc)
             return []
