@@ -138,7 +138,10 @@ public class ComplianceController {
         return ResponseEntity.ok(csv);
     }
 
-    @GetMapping("/report")
+    // The compliance dashboard calls /api/v1/compliance/report. The bare /report path is the
+    // original mapping and is kept so existing bookmarks keep working.
+    @GetMapping({"/api/v1/compliance/report", "/report"})
+    @Operation(summary = "Monthly compliance report (demo values plus live advisory approval counts)")
     public ResponseEntity<ComplianceReport> getReport(
             @RequestParam(defaultValue = "current") String month) {
 
@@ -198,7 +201,9 @@ public class ComplianceController {
         );
     }
 
-    @GetMapping("/sil-status")
+    // Same as above: the dashboard uses /api/v1/compliance/sil-status; /sil-status is kept.
+    @GetMapping({"/api/v1/compliance/sil-status", "/sil-status"})
+    @Operation(summary = "SIL assessment status (static register summary)")
     public ResponseEntity<Map<String,Object>> getSilStatus() {
         Map<String,Object> result = new java.util.LinkedHashMap<>();
         result.put("standard", "IEC 61511:2016 Clause 9.3");
