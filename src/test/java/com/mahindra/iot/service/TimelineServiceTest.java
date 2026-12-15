@@ -1,0 +1,64 @@
+package com.mahindra.iot.service;
+
+import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
+
+import java.time.Instant;
+import java.util.List;
+import java.util.Map;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+
+class TimelineServiceTest {
+
+    @Test
+    void readsEveryQueryPageAndSortsAlertsAndAcknowledgements() {
+        DynamoDbClient dynamo = mock(DynamoDbClient.class);
+        String alertTime = Instant.now().minusSeconds(600).toString();
+        String ackTime = Instant.now().minusSeconds(300).toString();
+
+        Map<String, AttributeValue> normalReading = Map.of(
+                "deviceId", AttributeValue.fromS("COMP-01"),
+                "timestamp", AttributeValue.fromS(alertTime),
+                "status", AttributeValue.fromS("NORMAL"));
+        Map<String, AttributeValue> alertRow = Map.of(
+                "deviceId", AttributeValue.fromS("COMP-01"),
+                "timestamp", AttributeValue.fromS(alertTime),
+                "alertId", AttributeValue.fromS("alert-1"),
+                "status", AttributeValue.fromS("CRITICAL"),
+                "sensorType", AttributeValue.fromS("VIBRATION"),
+                "value", AttributeValue.fromN("12.5"));
+        Map<String, AttributeValue> ackRow = Map.of(
+                "deviceId", AttributeValue.fromS("COMP-01"),
+                "timestamp", AttributeValue.fromS(ackTime),
+                "recordType", AttributeValue.fromS("ALERT_ACKNOWLEDGEMENT"),
+                "alertId", AttributeValue.fromS("ack#alert-1"),
+                "originalAlertId", AttributeValue.fromS("alert-1"),
+                "acknowledgedBy", AttributeValue.fromS("op-7"),
+                "acknowledgedAt", AttributeValue.fromS(ackTime));
+
+        Map<String, AttributeValue> page1End = Map.of("deviceId", AttributeValue.fromS("COMP-01"),
+                "timestamp", AttributeValue.fromS(alertTime));
+        when(dynamo.query(any(QueryRequest.class))).thenAnswer(call -> {
+            QueryRequest request = call.getArgument(0);
+            assertThat(request.keyConditionExpression()).isEqualTo("deviceId = :mid AND #ts >= :from");
+            if (!request.hasExclusiveStartKey()) {
+                return QueryResponse.builder().items(List.of(normalReading, alertRow)).lastEvaluatedKey(page1End).build();
+            }
+            return QueryResponse.builder().items(List.of(ackRow)).build();
+        });
+
+        TimelineService.MachineTimeline timeline = new TimelineService(dynamo, "iot-sensor-events")
+                .buildTimeline("COMP-01", 24);
+
+        assertThat(timeline.events()).extracting(TimelineService.TimelineEvent::type)
+                .containsExactly("SENSOR_CRITICAL", "ALERT_ACKNOWLEDGED");
+        assertThat(timeline.events().get(1).detail()).contains("op-7");
+    }
+}

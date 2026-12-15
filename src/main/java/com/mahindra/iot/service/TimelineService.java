@@ -4,8 +4,8 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
-import software.amazon.awssdk.services.dynamodb.model.ScanRequest;
-import software.amazon.awssdk.services.dynamodb.model.ScanResponse;
+import software.amazon.awssdk.services.dynamodb.model.QueryRequest;
+import software.amazon.awssdk.services.dynamodb.model.QueryResponse;
 
 import java.time.Instant;
 import java.time.ZoneOffset;
@@ -41,31 +41,24 @@ public class TimelineService {
         Instant from = Instant.now().minusSeconds(hours * 3600L);
         String fromStr = from.toString();
 
-        ScanResponse alerts = dynamo.scan(ScanRequest.builder()
-            .tableName(table)
-            .filterExpression(
-                "deviceId = :mid AND #ts >= :from AND attribute_exists(alertId) "
-                    + "AND attribute_not_exists(recordType)")
-            .expressionAttributeNames(Map.of("#ts", "timestamp"))
-            .expressionAttributeValues(Map.of(
-                ":mid", AttributeValue.fromS(machineId),
-                ":from", AttributeValue.fromS(fromStr)))
-            .build());
-
-        ScanResponse acks = dynamo.scan(ScanRequest.builder()
-            .tableName(table)
-            .filterExpression(
-                "deviceId = :mid AND recordType = :type AND #ts >= :from")
-            .expressionAttributeNames(Map.of("#ts", "acknowledgedAt"))
-            .expressionAttributeValues(Map.of(
-                ":mid", AttributeValue.fromS(machineId),
-                ":type", AttributeValue.fromS(ACK_RECORD_TYPE),
-                ":from", AttributeValue.fromS(fromStr)))
-            .build());
+        // One Query on the partition key (deviceId) with a sort-key range (timestamp >= from)
+        // reads only this machine's rows in the window. Acknowledgement audit rows use the
+        // acknowledgement time as their timestamp, so they fall in the same range.
+        List<Map<String, AttributeValue>> alerts = new ArrayList<>();
+        List<Map<String, AttributeValue>> acks = new ArrayList<>();
+        for (Map<String, AttributeValue> item : queryMachineWindow(machineId, fromStr)) {
+            boolean isAckRecord = ACK_RECORD_TYPE.equals(strVal(item, "recordType"));
+            boolean isAlertRow = item.containsKey("alertId") && !item.containsKey("recordType");
+            if (isAckRecord) {
+                acks.add(item);
+            } else if (isAlertRow) {
+                alerts.add(item);
+            }
+        }
 
         List<TimelineEvent> events = new ArrayList<>();
 
-        for (Map<String, AttributeValue> item : alerts.items()) {
+        for (Map<String, AttributeValue> item : alerts) {
             String severity = strVal(item, "status");
             String ts = strVal(item, "timestamp");
             String alertId = strVal(item, "alertId");
@@ -109,7 +102,7 @@ public class TimelineService {
             }
         }
 
-        for (Map<String, AttributeValue> item : acks.items()) {
+        for (Map<String, AttributeValue> item : acks) {
             String ts = strVal(item, "acknowledgedAt");
             String operator = strVal(item, "acknowledgedBy");
             String note = strVal(item, "operatorNote");
@@ -132,6 +125,31 @@ public class TimelineService {
             Instant.now().toString(),
             hours, events
         );
+    }
+
+    /**
+     * All rows of one machine with timestamp >= from. A Query returns at most 1 MB per call,
+     * so we keep asking with ExclusiveStartKey until LastEvaluatedKey is empty.
+     */
+    private List<Map<String, AttributeValue>> queryMachineWindow(String machineId, String fromStr) {
+        List<Map<String, AttributeValue>> rows = new ArrayList<>();
+        Map<String, AttributeValue> startKey = null;
+        do {
+            QueryRequest.Builder request = QueryRequest.builder()
+                .tableName(table)
+                .keyConditionExpression("deviceId = :mid AND #ts >= :from")
+                .expressionAttributeNames(Map.of("#ts", "timestamp"))
+                .expressionAttributeValues(Map.of(
+                    ":mid", AttributeValue.fromS(machineId),
+                    ":from", AttributeValue.fromS(fromStr)));
+            if (startKey != null) {
+                request.exclusiveStartKey(startKey);
+            }
+            QueryResponse page = dynamo.query(request.build());
+            rows.addAll(page.items());
+            startKey = page.lastEvaluatedKey();
+        } while (startKey != null && !startKey.isEmpty());
+        return rows;
     }
 
     private String strVal(Map<String, AttributeValue> item, String key) {
