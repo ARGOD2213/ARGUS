@@ -552,7 +552,7 @@ Tests need no AWS account or keys (AWS clients and models are mocks or stand-ins
 uses LocalStack in Docker and is skipped when Docker is not available.
 
 ```bash
-mvn -B verify                                                     # 113 Java tests + JaCoCo report
+mvn -B verify                                                     # 115 Java tests + JaCoCo report
 python3 -I -m unittest discover -s tests/python -t tests/python   # 74 Python tests
 ```
 
@@ -569,7 +569,7 @@ python3 -I -m unittest discover -s tests/python -t tests/python   # 74 Python te
 | `AlertWorkflowControllerTest` | Review state machine over HTTP: 200 / 404 / 409, lost race 409, 401 without login |
 | `TimelineServiceTest`, `TimelineControllerTest` | Timeline reads every query page; event details and colours; an advisory stays right after its alert and an alert before its same-second acknowledgement; blank machine id -> 400; hours clamped |
 | `DashboardServiceTest` | Overview counts statuses case-insensitively, averages only known risk scores, keeps the top 5 sensor types and the latest 10 readings, skips entries it cannot convert |
-| `ShiftHandoverServiceTest` | Handover counts every scan page; notes are valid JSON with unique keys |
+| `ShiftHandoverServiceTest` | Handover counts every scan page and ranks the top 3 machines; notes are valid JSON with unique keys |
 | `ComplianceControllerTest` | Report and SIL status served on the dashboard paths and the old paths; 401 without login |
 | `SensorControllerSecurityTest`, `SecurityConfigTest` | 401 rules, public endpoints, validation ProblemDetail, blank/default password refused |
 | `OperationalAlertScoringServiceTest`, `PredictiveAnalysisServiceTest` | Precision score bounds; model -> cache -> rule-based fallback |
