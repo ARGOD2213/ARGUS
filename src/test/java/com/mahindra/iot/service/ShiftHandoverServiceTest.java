@@ -85,4 +85,46 @@ class ShiftHandoverServiceTest {
             assertThat(note.get("type").asText()).isEqualTo("HANDOVER_NOTE");
         }
     }
+
+    @Test
+    void summaryRanksTheThreeMostAffectedMachinesAndFlagsCriticalRisk() {
+        List<Map<String, AttributeValue>> rows = List.of(
+                machineAlert("b1", "PUMP-02", "WARNING"),
+                machineAlert("b2", "COMP-01", "CRITICAL"),
+                machineAlert("b3", "COMP-01", "WARNING"),
+                machineAlert("b4", "FAN-03", "WARNING"),
+                machineAlert("b5", "BOILER-04", "WARNING"),
+                machineAlert("b6", "COMP-01", "WARNING"));
+        when(dynamo.scan(any(ScanRequest.class))).thenReturn(ScanResponse.builder().items(rows).build());
+
+        ShiftHandoverService.HandoverSummary summary = service.generateSummary(8);
+
+        // COMP-01 has the most alerts; the one-alert machines keep the order they were first seen in.
+        assertThat(summary.topMachineIssues())
+                .containsExactly("COMP-01 (3 alerts)", "PUMP-02 (1 alerts)", "FAN-03 (1 alerts)");
+        assertThat(summary.aiHandoverNote())
+                .containsEntry("riskScore", "ELEVATED")
+                .containsEntry("confidence", "HIGH");
+        assertThat((String) summary.aiHandoverNote().get("summary"))
+                .startsWith("Shift summary: 6 alerts total, 1 CRITICAL, 6 unacknowledged.")
+                .contains("Top affected: COMP-01 (3 alerts), PUMP-02 (1 alerts), FAN-03 (1 alerts).");
+    }
+
+    @Test
+    void summaryWithNoAlertsSaysNone() {
+        when(dynamo.scan(any(ScanRequest.class))).thenReturn(ScanResponse.builder().items(List.of()).build());
+
+        ShiftHandoverService.HandoverSummary summary = service.generateSummary(8);
+
+        assertThat(summary.topMachineIssues()).isEmpty();
+        assertThat(summary.aiHandoverNote())
+                .containsEntry("riskScore", "NORMAL")
+                .containsEntry("confidence", "MEDIUM");
+        assertThat((String) summary.aiHandoverNote().get("summary")).contains("Top affected: none.");
+    }
+
+    private static Map<String, AttributeValue> machineAlert(String id, String machine, String status) {
+        return Map.of("alertId", AttributeValue.fromS(id), "status", AttributeValue.fromS(status),
+                "deviceId", AttributeValue.fromS(machine));
+    }
 }

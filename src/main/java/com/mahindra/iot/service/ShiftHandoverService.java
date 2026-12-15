@@ -23,7 +23,6 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
-import java.util.stream.Collectors;
 
 @Service
 public class ShiftHandoverService {
@@ -69,34 +68,7 @@ public class ShiftHandoverService {
             }
         }
         long open = alerts.size() - acknowledged;
-
-        Map<String, Long> machineCounts = alerts.stream()
-            .collect(Collectors.groupingBy(
-                a -> strVal(a, "deviceId"),
-                LinkedHashMap::new,
-                Collectors.counting()));
-        List<String> topMachines = machineCounts.entrySet().stream()
-            .sorted(Map.Entry.<String, Long>comparingByValue().reversed())
-            .limit(3)
-            .map(e -> e.getKey() + " (" + e.getValue() + " alerts)")
-            .toList();
-
-        String aiText = "Shift summary: " + alerts.size()
-            + " alerts total, " + critical + " CRITICAL, "
-            + open + " unacknowledged. Top affected: "
-            + (topMachines.isEmpty() ? "none" : String.join(", ", topMachines))
-            + ". Rule engine operating normally. Verify all open alerts before handover.";
-
-        Map<String, Object> aiAdvisory = new LinkedHashMap<>();
-        aiAdvisory.put("banner", "[AI ADVISORY | Not a control action | Rule engine has final authority]");
-        aiAdvisory.put("label", "AI ADVISORY");
-        aiAdvisory.put("notice", "Not a control action");
-        aiAdvisory.put("authority", "Rule engine has final authority");
-        aiAdvisory.put("confidence", alerts.size() > 5 ? "HIGH" : "MEDIUM");
-        aiAdvisory.put("analysis", aiText);
-        aiAdvisory.put("summary", aiText);
-        aiAdvisory.put("riskScore", critical > 0 ? "ELEVATED" : "NORMAL");
-        aiAdvisory.put("validFor", "30 minutes");
+        List<String> topMachines = topAffectedMachines(alerts);
 
         return new HandoverSummary(
             shiftStartStr,
@@ -107,8 +79,57 @@ public class ShiftHandoverService {
             acknowledged,
             open,
             topMachines,
-            aiAdvisory
+            buildHandoverNote(alerts.size(), critical, open, topMachines)
         );
+    }
+
+    /** "COMP-01 (3 alerts)" for the three machines with the most alerts; ties keep first-seen order. */
+    private List<String> topAffectedMachines(List<Map<String, AttributeValue>> alerts) {
+        Map<String, Long> alertsPerMachine = new LinkedHashMap<>();
+        for (Map<String, AttributeValue> alert : alerts) {
+            alertsPerMachine.merge(strVal(alert, "deviceId"), 1L, Long::sum);
+        }
+
+        List<Map.Entry<String, Long>> sorted = new ArrayList<>(alertsPerMachine.entrySet());
+        // List.sort is stable, so machines with the same count stay in first-seen order.
+        sorted.sort((left, right) -> Long.compare(right.getValue(), left.getValue()));
+
+        List<String> top = new ArrayList<>();
+        for (Map.Entry<String, Long> entry : sorted) {
+            if (top.size() == 3) {
+                break;
+            }
+            top.add(entry.getKey() + " (" + entry.getValue() + " alerts)");
+        }
+        return top;
+    }
+
+    /**
+     * Template text for the handover card (no model call). It carries the advisory labels so the
+     * dashboard shows it is not a control action.
+     */
+    private Map<String, Object> buildHandoverNote(int totalAlerts, long critical, long open, List<String> topMachines) {
+        String topAffected = "none";
+        if (!topMachines.isEmpty()) {
+            topAffected = String.join(", ", topMachines);
+        }
+        String text = "Shift summary: " + totalAlerts
+            + " alerts total, " + critical + " CRITICAL, "
+            + open + " unacknowledged. Top affected: "
+            + topAffected
+            + ". Rule engine operating normally. Verify all open alerts before handover.";
+
+        Map<String, Object> note = new LinkedHashMap<>();
+        note.put("banner", "[AI ADVISORY | Not a control action | Rule engine has final authority]");
+        note.put("label", "AI ADVISORY");
+        note.put("notice", "Not a control action");
+        note.put("authority", "Rule engine has final authority");
+        note.put("confidence", totalAlerts > 5 ? "HIGH" : "MEDIUM");
+        note.put("analysis", text);
+        note.put("summary", text);
+        note.put("riskScore", critical > 0 ? "ELEVATED" : "NORMAL");
+        note.put("validFor", "30 minutes");
+        return note;
     }
 
     /**
