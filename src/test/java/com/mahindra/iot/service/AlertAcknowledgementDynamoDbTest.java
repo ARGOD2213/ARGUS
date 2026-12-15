@@ -1,5 +1,7 @@
 package com.mahindra.iot.service;
 
+import com.mahindra.iot.model.SensorEvent;
+import com.mahindra.iot.repository.SensorEventRepository;
 import com.mahindra.iot.service.AlertAcknowledgementService.AckResult;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
@@ -10,6 +12,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
 import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider;
+import software.amazon.awssdk.enhanced.dynamodb.DynamoDbEnhancedClient;
 import software.amazon.awssdk.regions.Region;
 import software.amazon.awssdk.services.dynamodb.DynamoDbClient;
 import software.amazon.awssdk.services.dynamodb.model.AttributeDefinition;
@@ -39,7 +42,8 @@ import static org.mockito.Mockito.mock;
 /**
  * Real DynamoDB API (LocalStack in Docker). Proves two claims that mocks cannot:
  * the paginated scan finds an alert hidden behind many other rows, and concurrent
- * acknowledgements produce exactly one winner and one audit record.
+ * acknowledgements produce exactly one winner and one audit record. It also checks that
+ * the conditional save used by the advisory review workflow rejects a stale write.
  */
 @Testcontainers(disabledWithoutDocker = true)
 class AlertAcknowledgementDynamoDbTest {
@@ -137,5 +141,31 @@ class AlertAcknowledgementDynamoDbTest {
 
         // A later retry is idempotent and returns the same operator.
         assertThat(service.acknowledge("alert-race", "op-late", "").acknowledgedBy()).isIn(winners);
+    }
+
+    @Test
+    void advisoryReviewSaveIsRejectedWhenTheStatusAlreadyChanged() {
+        SensorEventRepository repository = new SensorEventRepository(
+                DynamoDbEnhancedClient.builder().dynamoDbClient(dynamo).build());
+        // WARNING (not CRITICAL) so this row stays out of the acknowledgement test above.
+        SensorEvent advisory = SensorEvent.builder().deviceId("FAN-07").timestamp("2026-12-01T09:00:00Z")
+                .alertId("alert-review").status("WARNING").build();
+        repository.save(advisory);
+
+        // Two reviewers both read the advisory while it was DRAFT.
+        SensorEvent firstReviewer = SensorEvent.builder().deviceId("FAN-07").timestamp("2026-12-01T09:00:00Z")
+                .alertId("alert-review").status("WARNING").aiReviewStatus("REVIEWED").aiReviewedBy("asha").build();
+        SensorEvent secondReviewer = SensorEvent.builder().deviceId("FAN-07").timestamp("2026-12-01T09:00:00Z")
+                .alertId("alert-review").status("WARNING").aiReviewStatus("REJECTED").aiReviewedBy("ravi").build();
+
+        assertThat(repository.saveIfReviewStatus(firstReviewer, "DRAFT")).isTrue();
+        assertThat(repository.saveIfReviewStatus(secondReviewer, "DRAFT")).isFalse();
+
+        Map<String, AttributeValue> stored = dynamo.getItem(builder -> builder.tableName(TABLE)
+                .key(Map.of("deviceId", AttributeValue.fromS("FAN-07"),
+                        "timestamp", AttributeValue.fromS("2026-12-01T09:00:00Z")))
+                .consistentRead(true)).item();
+        assertThat(stored.get("aiReviewStatus").s()).isEqualTo("REVIEWED");
+        assertThat(stored.get("aiReviewedBy").s()).isEqualTo("asha");
     }
 }

@@ -6,6 +6,8 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Repository;
 import software.amazon.awssdk.enhanced.dynamodb.*;
 import software.amazon.awssdk.enhanced.dynamodb.model.*;
+import software.amazon.awssdk.services.dynamodb.model.AttributeValue;
+import software.amazon.awssdk.services.dynamodb.model.ConditionalCheckFailedException;
 import software.amazon.awssdk.services.dynamodb.model.DynamoDbException;
 
 import java.util.*;
@@ -33,6 +35,39 @@ public class SensorEventRepository {
         }
     }
 
+    /**
+     * Saves the event only if, in DynamoDB, its advisory review status is still
+     * {@code expectedStatus} (a missing status counts as DRAFT). This is an optimistic check:
+     * DynamoDB evaluates the condition and writes in one atomic step, so when two reviewers act
+     * on the same advisory at the same time only the first write succeeds.
+     *
+     * @return true if saved, false if someone else changed the status first
+     */
+    public boolean saveIfReviewStatus(SensorEvent event, String expectedStatus) {
+        String condition = "aiReviewStatus = :expected";
+        if ("DRAFT".equals(expectedStatus)) {
+            condition = "attribute_not_exists(aiReviewStatus) OR aiReviewStatus = :expected";
+        }
+        Expression onlyIfUnchanged = Expression.builder()
+                .expression(condition)
+                .putExpressionValue(":expected", AttributeValue.fromS(expectedStatus))
+                .build();
+        try {
+            table().putItem(PutItemEnhancedRequest.builder(SensorEvent.class)
+                    .item(event)
+                    .conditionExpression(onlyIfUnchanged)
+                    .build());
+            return true;
+        } catch (ConditionalCheckFailedException e) {
+            log.info("Review status of alert {} changed concurrently; not saved", event.getAlertId());
+            return false;
+        } catch (DynamoDbException e) {
+            log.error("DynamoDB conditional save failed: {}", e.getMessage());
+            throw new RuntimeException("Failed to save sensor event", e);
+        }
+    }
+
+    /** All rows of one device (partition), in sort-key order = OLDEST first. */
     public List<SensorEvent> findByDeviceId(String deviceId) {
         try {
             QueryConditional qc = QueryConditional.keyEqualTo(
@@ -44,6 +79,7 @@ public class SensorEventRepository {
         }
     }
 
+    /** Full table scan. Only for dashboards at demo volume; results are cached by the callers. */
     public List<SensorEvent> findAll() {
         try {
             return table().scan().items().stream().toList();
@@ -53,6 +89,7 @@ public class SensorEventRepository {
         }
     }
 
+    /** Linear search over a full scan (no GSI on alertId yet). */
     public Optional<SensorEvent> findByAlertId(String alertId) {
         return findAll().stream()
                 .filter(event -> alertId.equals(event.getAlertId()))

@@ -18,6 +18,8 @@ import org.springframework.test.web.servlet.ResultActions;
 
 import java.util.Optional;
 
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.when;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.httpBasic;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
@@ -46,6 +48,7 @@ class AlertWorkflowControllerTest {
                 .status("CRITICAL").aiReviewStatus("DRAFT").aiEvidenceId("evidence-1").build();
         when(repository.findByAlertId("alert-1")).thenReturn(Optional.of(advisory));
         when(repository.findByAlertId("missing")).thenReturn(Optional.empty());
+        when(repository.saveIfReviewStatus(any(), anyString())).thenReturn(true);
     }
 
     private ResultActions postStep(String alertId, String step) throws Exception {
@@ -79,6 +82,14 @@ class AlertWorkflowControllerTest {
         postStep("alert-1", "reject").andExpect(status().isOk())
                 .andExpect(jsonPath("$.reviewStatus").value("REJECTED"));
         postStep("alert-1", "review").andExpect(status().isConflict());
+    }
+
+    @Test
+    void reviewThatLosesARaceWithAnotherReviewerIsAConflict() throws Exception {
+        when(repository.saveIfReviewStatus(any(), anyString())).thenReturn(false);
+        postStep("alert-1", "review")
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.detail").value("Advisory alert-1 was changed by another reviewer; reload and try again"));
     }
 
     @Test

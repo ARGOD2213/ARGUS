@@ -95,11 +95,18 @@ public class AdvisoryWorkflowService {
     }
 
     private AdvisoryDecision persistDecision(SensorEvent event, String nextState, String reviewer, String note) {
+        String previousState = normalizeStatus(event.getAiReviewStatus());
         event.setAiReviewStatus(nextState);
         event.setAiReviewedBy(defaultReviewer(reviewer));
         event.setAiReviewNote((note == null || note.isBlank()) ? defaultNote(nextState) : note);
         event.setAiReviewedAt(Instant.now().toString());
-        sensorEventRepository.save(event);
+        // Optimistic concurrency: write only if nobody changed the status since we read it.
+        // Without this, two reviewers could both pass requireCurrentState and the last write wins.
+        boolean saved = sensorEventRepository.saveIfReviewStatus(event, previousState);
+        if (!saved) {
+            throw new InvalidAdvisoryTransitionException(
+                    "Advisory " + event.getAlertId() + " was changed by another reviewer; reload and try again");
+        }
         return new AdvisoryDecision(
                 event.getAlertId(),
                 event.getAiReviewStatus(),
@@ -212,6 +219,10 @@ public class AdvisoryWorkflowService {
         public InvalidAdvisoryTransitionException(String currentState, Set<String> allowedStates) {
             super("Invalid advisory transition from " + currentState
                     + "; allowed from " + allowedStates.stream().sorted().toList());
+        }
+
+        public InvalidAdvisoryTransitionException(String message) {
+            super(message);
         }
     }
 
