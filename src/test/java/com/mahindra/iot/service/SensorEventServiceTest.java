@@ -206,4 +206,40 @@ class SensorEventServiceTest {
                 .containsEntry("criticals", 1L).containsEntry("averageValue", 40.0)
                 .containsEntry("latestEvent", "t3");
     }
+
+    @Test
+    void deviceStatsIgnoreAcknowledgementRowsAndUseTheNewestTimestamp() {
+        // Repository returns oldest first; acknowledgement audit rows have no value.
+        when(repository.findByDeviceId("COMP-01")).thenReturn(java.util.List.of(
+                SensorEvent.builder().status("NORMAL").value(20.0).timestamp("2026-12-01T10:00:00Z").build(),
+                SensorEvent.builder().recordType("ALERT_ACKNOWLEDGEMENT").timestamp("2026-12-01T10:05:00Z").build(),
+                SensorEvent.builder().status("CRITICAL").value(60.0).timestamp("2026-12-01T10:03:00Z").build()));
+
+        var stats = service.getDeviceStats("COMP-01");
+
+        assertThat(stats).containsEntry("totalEvents", 2).containsEntry("criticals", 1L)
+                .containsEntry("averageValue", 40.0)
+                .containsEntry("latestEvent", "2026-12-01T10:03:00Z");
+    }
+
+    @Test
+    void criticalAlertReportsTheCriticalThreshold() {
+        service.ingestEvent(reading("TEMPERATURE", 55));
+
+        ArgumentCaptor<Alert> alert = ArgumentCaptor.forClass(Alert.class);
+        verify(snsAlertService).publishAlert(alert.capture());
+        assertThat(alert.getValue().getThreshold()).isEqualTo(50.0);
+        assertThat(alert.getValue().getMessage()).contains("threshold 50.00");
+    }
+
+    @Test
+    void failureToSaveAlertIdsAfterTheAlertWasSentDoesNotFailTheIngest() {
+        // First save (the reading) works, second save (alert ids) fails.
+        doAnswer(inv -> null).doThrow(new RuntimeException("dynamo throttled")).when(repository).save(any());
+
+        SensorEvent event = service.ingestEvent(reading("TEMPERATURE", 55));
+
+        assertThat(event.getAlertId()).isNotBlank();
+        verify(snsAlertService, times(1)).publishAlert(any());
+    }
 }

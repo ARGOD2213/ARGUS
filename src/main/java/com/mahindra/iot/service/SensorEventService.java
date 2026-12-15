@@ -215,7 +215,13 @@ public class SensorEventService {
         advisoryWorkflowService.initializeDraftEvidence(event);
 
         // Same deviceId + timestamp key as step 4, so this overwrites that row with the alert ids.
-        repository.save(event);
+        // Best-effort: the reading is already stored and the alert already sent. Throwing here
+        // would return 500 and make the client resend -> a second alert for the same reading.
+        try {
+            repository.save(event);
+        } catch (RuntimeException e) {
+            log.error("Alert {} sent but alert ids not saved on the event row: {}", alert.getAlertId(), e.getMessage());
+        }
 
         cacheAlert(event.getDeviceId(), alert);
         log.warn("ALERT: alertId={}, device={}, severity={}, riskScore={}",
@@ -223,16 +229,17 @@ public class SensorEventService {
     }
 
     private Alert buildAlert(SensorEvent event) {
+        double crossedThreshold = crossedThreshold(event);
         String message = String.format("[%s] %s on %s = %.2f (threshold %.2f)",
                 event.getStatus(), event.getSensorType(), event.getDeviceId(),
-                event.getValue(), event.getWarningThreshold());
+                event.getValue(), crossedThreshold);
 
         return Alert.builder()
                 .alertId(UUID.randomUUID().toString())
                 .deviceId(event.getDeviceId())
                 .sensorType(event.getSensorType())
                 .value(event.getValue())
-                .threshold(event.getWarningThreshold())
+                .threshold(crossedThreshold)
                 .severity(event.getStatus())
                 .message(message)
                 .timestamp(event.getTimestamp())
@@ -240,6 +247,18 @@ public class SensorEventService {
                 .aiSummary(event.getAiIncidentSummary())
                 .aiRiskScore(event.getAiRiskScore())
                 .build();
+    }
+
+    /** The limit that was actually crossed: the critical one for CRITICAL alerts. */
+    private static double crossedThreshold(SensorEvent event) {
+        Double threshold = event.getWarningThreshold();
+        if (ThresholdConfig.CRITICAL.equals(event.getStatus()) && event.getCriticalThreshold() != null) {
+            threshold = event.getCriticalThreshold();
+        }
+        if (threshold == null) {
+            return 0.0;
+        }
+        return threshold;
     }
 
     // ── CACHES ──────────────────────────────────────────────────────────────
@@ -288,10 +307,18 @@ public class SensorEventService {
     public Map<String, Object> getDeviceStats(String deviceId) {
         List<SensorEvent> events = repository.findByDeviceId(deviceId);
 
+        int readings = 0;
         long warnings = 0;
         long criticals = 0;
         double sum = 0;
+        String latestEvent = null;
         for (SensorEvent event : events) {
+            // The same table also holds acknowledgement audit rows (recordType set, no value).
+            // They are not readings, and a null value would crash the sum below.
+            if (event.getRecordType() != null || event.getValue() == null) {
+                continue;
+            }
+            readings++;
             if (ThresholdConfig.WARNING.equals(event.getStatus())) {
                 warnings++;
             }
@@ -299,18 +326,24 @@ public class SensorEventService {
                 criticals++;
             }
             sum += event.getValue();
+            // ISO-8601 strings compare in time order. The query returns oldest first, so we
+            // cannot just take element 0.
+            if (latestEvent == null || event.getTimestamp().compareTo(latestEvent) > 0) {
+                latestEvent = event.getTimestamp();
+            }
         }
 
         double averageValue = 0.0;
-        String latestEvent = "N/A";
-        if (!events.isEmpty()) {
-            averageValue = sum / events.size();
-            latestEvent = events.get(0).getTimestamp();
+        if (readings > 0) {
+            averageValue = sum / readings;
+        }
+        if (latestEvent == null) {
+            latestEvent = "N/A";
         }
 
         return Map.of(
                 "deviceId", deviceId,
-                "totalEvents", events.size(),
+                "totalEvents", readings,
                 "warnings", warnings,
                 "criticals", criticals,
                 "averageValue", averageValue,
