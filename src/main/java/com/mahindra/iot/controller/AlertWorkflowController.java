@@ -80,7 +80,7 @@ public class AlertWorkflowController {
     }
 
     @PostMapping("/{alertId}/review")
-    public ResponseEntity<?> review(
+    public ResponseEntity<AdvisoryDecision> review(
             @PathVariable String alertId,
             @RequestBody Map<String, String> body) {
         return executeDecision(() -> advisoryWorkflowService.review(
@@ -91,7 +91,7 @@ public class AlertWorkflowController {
     }
 
     @PostMapping("/{alertId}/approve")
-    public ResponseEntity<?> approve(
+    public ResponseEntity<AdvisoryDecision> approve(
             @PathVariable String alertId,
             @RequestBody Map<String, String> body) {
         return executeDecision(() -> advisoryWorkflowService.approve(
@@ -102,7 +102,7 @@ public class AlertWorkflowController {
     }
 
     @PostMapping("/{alertId}/reject")
-    public ResponseEntity<?> reject(
+    public ResponseEntity<AdvisoryDecision> reject(
             @PathVariable String alertId,
             @RequestBody Map<String, String> body) {
         return executeDecision(() -> advisoryWorkflowService.reject(
@@ -113,12 +113,8 @@ public class AlertWorkflowController {
     }
 
     @GetMapping("/{alertId}/evidence")
-    public ResponseEntity<?> evidence(@PathVariable String alertId) {
-        try {
-            return ResponseEntity.ok(advisoryWorkflowService.getEvidence(alertId));
-        } catch (IllegalArgumentException ex) {
-            return ResponseEntity.badRequest().body(Map.of("error", ex.getMessage()));
-        }
+    public ResponseEntity<AdvisoryEvidence> evidence(@PathVariable String alertId) {
+        return ResponseEntity.ok(advisoryWorkflowService.getEvidence(alertId));
     }
 
     @GetMapping("/evidence")
@@ -126,12 +122,9 @@ public class AlertWorkflowController {
         return ResponseEntity.ok(advisoryWorkflowService.getRecentEvidence());
     }
 
-    private ResponseEntity<?> executeDecision(DecisionSupplier supplier) {
-        try {
-            return ResponseEntity.ok(supplier.get());
-        } catch (IllegalArgumentException | IllegalStateException ex) {
-            return ResponseEntity.badRequest().body(Map.of("error", ex.getMessage()));
-        }
+    // Unknown alert -> 404, step not allowed from current state -> 409 (see ApiExceptionHandler).
+    private ResponseEntity<AdvisoryDecision> executeDecision(DecisionSupplier supplier) {
+        return ResponseEntity.ok(supplier.get());
     }
 
     @FunctionalInterface

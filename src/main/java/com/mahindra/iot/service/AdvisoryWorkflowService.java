@@ -133,15 +133,13 @@ public class AdvisoryWorkflowService {
 
     private SensorEvent getRequiredEvent(String alertId) {
         return sensorEventRepository.findByAlertId(alertId)
-                .orElseThrow(() -> new IllegalArgumentException("No advisory found for alertId=" + alertId));
+                .orElseThrow(() -> new AdvisoryNotFoundException(alertId));
     }
 
     private void requireCurrentState(SensorEvent event, Set<String> allowedStates) {
         String currentState = normalizeStatus(event.getAiReviewStatus());
         if (!allowedStates.contains(currentState)) {
-            throw new IllegalStateException(
-                    "Invalid advisory transition from " + currentState + " to requested state"
-            );
+            throw new InvalidAdvisoryTransitionException(currentState, allowedStates);
         }
     }
 
@@ -200,6 +198,21 @@ public class AdvisoryWorkflowService {
             case STATUS_REJECTED -> "Rejected during human review";
             default -> "Awaiting human review";
         };
+    }
+
+    /** No alert/advisory exists for the given id (HTTP 404). */
+    public static class AdvisoryNotFoundException extends java.util.NoSuchElementException {
+        public AdvisoryNotFoundException(String alertId) {
+            super("No advisory found for alertId=" + alertId);
+        }
+    }
+
+    /** The requested review step is not allowed from the advisory's current state (HTTP 409). */
+    public static class InvalidAdvisoryTransitionException extends IllegalStateException {
+        public InvalidAdvisoryTransitionException(String currentState, Set<String> allowedStates) {
+            super("Invalid advisory transition from " + currentState
+                    + "; allowed from " + allowedStates.stream().sorted().toList());
+        }
     }
 
     public record AdvisoryDecision(
